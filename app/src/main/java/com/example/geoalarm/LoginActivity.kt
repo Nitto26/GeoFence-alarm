@@ -231,28 +231,54 @@ class LoginActivity : AppCompatActivity() {
                                 else -> "Server returned error (HTTP $statusCode)."
                             }
 
+                            var errorCode: String? = null
                             try {
                                 val rawErr = response.errorBody()?.string()
                                 if (!rawErr.isNullOrEmpty()) {
                                     val json = JSONObject(rawErr)
                                     val code = if (json.has("code")) json.getString("code") else null
+                                    errorCode = code
                                     val detail = if (json.has("detail")) json.getString("detail") else null
                                     val message = if (json.has("message")) json.getString("message") else null
 
+                                    if (code == "ACCOUNT_LOCKED") {
+                                        val reason = if (json.has("reason") && !json.isNull("reason")) json.getString("reason") else null
+                                        val lockedUntil = if (json.has("locked_until") && !json.isNull("locked_until")) json.getString("locked_until") else null
+                                        if (reason == "TOO_MANY_ATTEMPTS" && !lockedUntil.isNullOrBlank()) {
+                                            try {
+                                                val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).apply {
+                                                    timeZone = java.util.TimeZone.getTimeZone("UTC")
+                                                }
+                                                val cleanIso = lockedUntil.replace("Z", "")
+                                                val parsed = sdf.parse(cleanIso)
+                                                if (parsed != null && parsed.time > System.currentTimeMillis()) {
+                                                    lockoutUntilTimestamp = parsed.time
+                                                }
+                                            } catch (_: Exception) {}
+                                        }
+                                    }
+
                                     errorMsg = when (code) {
                                         "DEVICE_MISMATCH" -> "Device Mismatch: This account is bound to another phone.\n\nPlease contact your supervisor or administrator to reset your device binding."
-                                        "ACCOUNT_LOCKED" -> "Account Locked: Too many failed attempts or password expired.\n\nPlease contact your administrator."
+                                        "ACCOUNT_LOCKED" -> detail?.takeIf { it.isNotBlank() } ?: message?.takeIf { it.isNotBlank() } ?: "Account Locked: Too many failed attempts. Please try again later or contact your administrator."
                                         "ACCOUNT_DISABLED" -> "Account Disabled: Please contact your supervisor."
                                         "INVALID_CREDENTIALS" -> "Invalid Tally ID or Password."
-                                        else -> detail ?: message ?: errorMsg
+                                        else -> detail?.takeIf { it.isNotBlank() } ?: message?.takeIf { it.isNotBlank() } ?: errorMsg
                                     }
                                 }
                             } catch (parseEx: Exception) {
                                 Log.w(TAG, "Error parsing server error body: ${parseEx.message}")
                             }
 
+                            val dialogTitle = when {
+                                errorCode == "ACCOUNT_LOCKED" -> "Account Locked"
+                                errorCode == "DEVICE_MISMATCH" || statusCode == 409 -> "Device Mismatch"
+                                statusCode == 403 -> "Access Denied"
+                                else -> "Login Failed"
+                            }
+
                             showAuthErrorDialog(
-                                title = if (statusCode == 403 || statusCode == 409) "Access Denied" else "Login Failed",
+                                title = dialogTitle,
                                 message = errorMsg
                             )
                         }

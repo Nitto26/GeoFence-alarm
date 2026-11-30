@@ -87,6 +87,90 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
         for (geofence in triggeringGeofences) {
             val jobId = geofence.requestId
 
+            if (jobId == "GEOFENCE_ACCOMMODATION") {
+                val now = System.currentTimeMillis()
+                if (transition == Geofence.GEOFENCE_TRANSITION_EXIT) {
+                    Log.d(TAG, "🟢 Accommodation EXIT detected by OS Geofence.")
+                    sharedPrefs.edit().putBoolean("WAS_INSIDE_STAY", false).apply()
+                    EventReporter.reportEvent(context = context, eventType = "accommodation_exit", jobId = "Accommodation", latitude = lat, longitude = lng)
+                    EventReporter.addLocalLog("Departed Accommodation (OS Geofence)")
+
+                    if (!isAlreadyClockedIn) {
+                        val isOffDay = ShiftScheduleHelper.isTodayOffDay(context)
+                        val isWorkTime = !isOffDay && ShiftScheduleHelper.isAnyJobWithinShiftHours(cachedJobs)
+
+                        if (isWorkTime) {
+                            val primaryJobId = cachedJobs.firstOrNull { it.siteType != "accommodation" && it.isStartingPoint != true }?.jobId
+                                ?: cachedJobs.firstOrNull()?.jobId
+                                ?: "Assigned Worksite"
+
+                            ShiftScheduleHelper.startOrResumeDailyWorkTime(sharedPrefs, now)
+                            sharedPrefs.edit()
+                                .putBoolean("IS_CLOCKED_IN", true)
+                                .putBoolean("IS_SYSTEM_ARMED", true)
+                                .putString("ACTIVE_JOB_ID", primaryJobId)
+                                .apply()
+
+                            WorkNotificationManager.showClockInNotification(context, primaryJobId, isAuto = true)
+                            EventReporter.reportEvent(context = context, eventType = "clock_in", jobId = primaryJobId, latitude = lat, longitude = lng)
+                            EventReporter.addLocalLog("Shift Auto-Started: Exited accommodation during work hours. Payroll timer active.")
+
+                            val serviceIntent = Intent(context, RadarService::class.java)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                context.startForegroundService(serviceIntent)
+                            } else {
+                                context.startService(serviceIntent)
+                            }
+
+                            val stateIntent = Intent(ACTION_WORK_STATE_CHANGED).apply {
+                                putExtra("IS_CLOCKED_IN", true)
+                                putExtra("CLOCK_IN_TIMESTAMP", now)
+                                putExtra("ACTIVE_JOB_ID", primaryJobId)
+                                setPackage(context.packageName)
+                            }
+                            context.sendBroadcast(stateIntent)
+                        } else {
+                            Log.d(TAG, "Accommodation exit outside scheduled shift hours. Clock-in skipped.")
+                            EventReporter.addLocalLog("Departed accommodation outside shift hours. Clock-in skipped.")
+                        }
+                    }
+                } else if (transition == Geofence.GEOFENCE_TRANSITION_ENTER) {
+                    Log.d(TAG, "🔴 Accommodation ENTER detected by OS Geofence.")
+                    sharedPrefs.edit().putBoolean("WAS_INSIDE_STAY", true).apply()
+                    EventReporter.reportEvent(context = context, eventType = "accommodation_entry", jobId = "Accommodation", latitude = lat, longitude = lng)
+                    EventReporter.addLocalLog("Returned to Accommodation (OS Geofence)")
+
+                    if (isAlreadyClockedIn) {
+                        val clockInTime = sharedPrefs.getLong("CLOCK_IN_TIMESTAMP", 0L)
+                        val dur = if (clockInTime > 0L) now - clockInTime else 0L
+                        val formattedDuration = if (dur > 0L) {
+                            val h = dur / 3600000
+                            val m = (dur % 3600000) / 60000
+                            String.format(java.util.Locale.US, "%02dh %02dm", h, m)
+                        } else ""
+
+                        val activeJobId = sharedPrefs.getString("ACTIVE_JOB_ID", "Assigned Worksite") ?: "Assigned Worksite"
+                        ShiftScheduleHelper.pauseAndAccumulateDailyWorkTime(sharedPrefs)
+                        sharedPrefs.edit()
+                            .putBoolean("IS_CLOCKED_IN", false)
+                            .putBoolean("IS_SYSTEM_ARMED", false)
+                            .apply()
+
+                        WorkNotificationManager.showClockOutNotification(context, activeJobId, formattedDuration)
+                        EventReporter.reportEvent(context = context, eventType = "clock_out", jobId = activeJobId, latitude = lat, longitude = lng)
+                        EventReporter.addLocalLog("Shift Auto-Ended: Returned to accommodation. Payroll paused.")
+
+                        val stateIntent = Intent(ACTION_WORK_STATE_CHANGED).apply {
+                            putExtra("IS_CLOCKED_IN", false)
+                            putExtra("ACTIVE_JOB_ID", activeJobId)
+                            setPackage(context.packageName)
+                        }
+                        context.sendBroadcast(stateIntent)
+                    }
+                }
+                continue
+            }
+
             if (transition == Geofence.GEOFENCE_TRANSITION_ENTER) {
                 Log.d(TAG, "🟢 Worksite ENTER detected for $jobId at ($lat, $lng)")
 

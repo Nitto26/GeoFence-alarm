@@ -41,6 +41,8 @@ data class JobItem(
     @SerializedName("schedule_period") val schedulePeriod: String? = null,
     @SerializedName("scheduled_date") val scheduledDate: String? = null,
     @SerializedName("date") val date: String? = null,
+    @SerializedName("boundary") val boundary: GeoJsonPolygon? = null,
+    @SerializedName("boundary_missing") val boundaryMissing: Boolean = false,
     @SerializedName("geofence_circle") val geofenceCircle: GeofenceCircle? = null
 )
 
@@ -50,6 +52,7 @@ data class AccommodationItem(
     @SerializedName("name") val name: String? = null,
     @SerializedName("address") val address: String? = null,
     @SerializedName("location") val location: List<LocationCoordinate> = emptyList(),
+    @SerializedName("boundary") val boundary: GeoJsonPolygon? = null,
     @SerializedName("geofence_circle") val geofenceCircle: GeofenceCircle? = null
 )
 

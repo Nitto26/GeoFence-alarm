@@ -104,7 +104,7 @@ object ShiftAlarmScheduler {
                 val triggerTime = shiftStartCal.timeInMillis
                 if (triggerTime > now && triggerTime < nextAlarmMillis) {
                     nextAlarmMillis = triggerTime
-                    nextAlarmJobName = job.jobTitle ?: job.jobId
+                    nextAlarmJobName = job.jobTitle?.trim()?.ifEmpty { null } ?: "Assigned Worksite"
                 }
             }
 

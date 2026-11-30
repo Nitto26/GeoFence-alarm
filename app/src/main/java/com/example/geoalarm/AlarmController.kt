@@ -208,8 +208,8 @@ object AlarmController {
                 options.toBundle()
             )
 
-            val title = if (isSabotage) "⚠ LOCATION IS OFF!" else "Destination Reached!"
-            val content = if (isSabotage) "Location is off! Tap to turn on location." else "Wake up! You have arrived."
+            val title = "⚠ LOCATION IS OFF"
+            val content = "Work time active! Please enable Location (GPS) to record your attendance."
 
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)

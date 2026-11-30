@@ -120,9 +120,20 @@ object GeofenceHelper {
     }
 
     /**
+     * GeoJSON ring [[lng, lat], ...] -> LatLng list, swapping GeoJSON (lng, lat) to (lat, lng),
+     * and dropping the closing repeat coordinate per Section 3.4.
+     */
+    fun ringToLatLng(ring: List<List<Double>>): List<com.google.android.gms.maps.model.LatLng> {
+        val points = ring.map { pt ->
+            com.google.android.gms.maps.model.LatLng(pt[1], pt[0]) // swap: GeoJSON is [lng, lat]
+        }
+        return if (points.size > 1 && points.first() == points.last()) points.dropLast(1) else points
+    }
+
+    /**
      * Determines whether (lat, lng) is within an active worksite boundary.
-     * Polygon: strictly inside polygon OR within pinpoint 10m perimeter buffer.
-     * Point: within 35m circular radius.
+     * Evaluates GeoJSON Polygon outer ring and excludes any internal holes per Section 3.2.
+     * Respects boundary_missing: true (returns false).
      */
     fun isCoordinateInsideJob(
         lat: Double,
@@ -130,11 +141,36 @@ object GeofenceHelper {
         job: JobItem,
         perimeterBuffer: Float = PINPOINT_PERIMETER_BUFFER_METERS
     ): Boolean {
-        if (job.location.isEmpty()) return false
+        if (job.boundaryMissing) return false
         if (job.siteType.equals("accommodation", ignoreCase = true) || job.isStartingPoint == true) {
             return false
         }
 
+        // 1. Evaluate GeoJSON boundary if present
+        val boundary = job.boundary
+        if (boundary?.coordinates != null && boundary.coordinates.isNotEmpty()) {
+            val outerRingCoords = ringToLatLng(boundary.coordinates[0]).map {
+                LocationCoordinate(it.latitude, it.longitude)
+            }
+            if (outerRingCoords.size >= 3) {
+                val isInsideOuter = isPointInPolygon(lat, lng, outerRingCoords) ||
+                        (minDistanceToPolygonPerimeter(lat, lng, outerRingCoords) <= perimeterBuffer)
+                if (!isInsideOuter) return false
+
+                // A point inside an internal hole counts as outside
+                if (boundary.coordinates.size > 1) {
+                    val inHole = boundary.coordinates.drop(1).any { holeRing ->
+                        val holeCoords = ringToLatLng(holeRing).map { LocationCoordinate(it.latitude, it.longitude) }
+                        holeCoords.size >= 3 && isPointInPolygon(lat, lng, holeCoords)
+                    }
+                    if (inHole) return false
+                }
+                return true
+            }
+        }
+
+        // 2. Fallback to point/polygon coordinates list
+        if (job.location.isEmpty()) return false
         val points = job.location
         return if (points.size >= 3) {
             if (isPointInPolygon(lat, lng, points)) return true
@@ -163,11 +199,34 @@ object GeofenceHelper {
 
     /**
      * Determines whether (lat, lng) is within Accommodation/Stay.
-     * Uses 25m perimeter buffer for polygons or 60m radius for points to accommodate
-     * residential buildings and indoor GPS drift.
+     * Evaluates GeoJSON Polygon outer ring and excludes holes, using 25m buffer for buildings/drift.
      */
     fun isCoordinateInsideAccommodation(lat: Double, lng: Double, acc: AccommodationItem?): Boolean {
-        if (acc == null || acc.location.isEmpty()) return false
+        if (acc == null) return false
+
+        val boundary = acc.boundary
+        if (boundary?.coordinates != null && boundary.coordinates.isNotEmpty()) {
+            val outerRingCoords = ringToLatLng(boundary.coordinates[0]).map {
+                LocationCoordinate(it.latitude, it.longitude)
+            }
+            if (outerRingCoords.size >= 3) {
+                val isInsideOuter = isPointInPolygon(lat, lng, outerRingCoords) ||
+                        (minDistanceToPolygonPerimeter(lat, lng, outerRingCoords) <= 25f)
+                if (!isInsideOuter) return false
+
+                // A point inside a hole counts as outside
+                if (boundary.coordinates.size > 1) {
+                    val inHole = boundary.coordinates.drop(1).any { holeRing ->
+                        val holeCoords = ringToLatLng(holeRing).map { LocationCoordinate(it.latitude, it.longitude) }
+                        holeCoords.size >= 3 && isPointInPolygon(lat, lng, holeCoords)
+                    }
+                    if (inHole) return false
+                }
+                return true
+            }
+        }
+
+        if (acc.location.isEmpty()) return false
         val points = acc.location
         return if (points.size >= 3) {
             if (isPointInPolygon(lat, lng, points)) return true
@@ -181,7 +240,19 @@ object GeofenceHelper {
      * Returns the minimum distance in meters to the accommodation boundary/center.
      */
     fun getDistanceToAccommodation(lat: Double, lng: Double, acc: AccommodationItem?): Float {
-        if (acc == null || acc.location.isEmpty()) return Float.MAX_VALUE
+        if (acc == null) return Float.MAX_VALUE
+
+        val boundary = acc.boundary
+        if (boundary?.coordinates != null && boundary.coordinates.isNotEmpty()) {
+            val outerRingCoords = ringToLatLng(boundary.coordinates[0]).map {
+                LocationCoordinate(it.latitude, it.longitude)
+            }
+            if (outerRingCoords.isNotEmpty()) {
+                return minDistanceToPolygonPerimeter(lat, lng, outerRingCoords)
+            }
+        }
+
+        if (acc.location.isEmpty()) return Float.MAX_VALUE
         return minDistanceToPolygonPerimeter(lat, lng, acc.location)
     }
 

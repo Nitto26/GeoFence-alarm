@@ -24,8 +24,11 @@ android {
             keystoreProperties.load(FileInputStream(keystorePropertiesFile))
         }
 
-        // Safely inject the key using standard Kotlin map syntax
-        val mapsKey = keystoreProperties.getProperty("MAPS_API_KEY") ?: ""
+        // Safely inject the key using priority: project property -> env var -> local.properties
+        val mapsKey = (project.findProperty("MAPS_API_KEY") as? String)
+            ?: System.getenv("MAPS_API_KEY")
+            ?: keystoreProperties.getProperty("MAPS_API_KEY")
+            ?: ""
         manifestPlaceholders["MAPS_API_KEY"] = mapsKey
         // ------------------------
     }

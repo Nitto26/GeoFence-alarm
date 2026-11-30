@@ -48,6 +48,51 @@ object WorkNotificationManager {
         }
     }
 
+    fun resolveSiteName(context: Context, jobId: String?): String {
+        if (jobId.isNullOrBlank()) return "Worksite"
+        val trimmed = jobId.trim()
+        if (trimmed.equals("ACCOMMODATION", ignoreCase = true) || trimmed.equals("CAMP", ignoreCase = true)) {
+            return "Accommodation Camp"
+        }
+
+        try {
+            val geoPrefs = context.getSharedPreferences("GeoPrefs", Context.MODE_PRIVATE)
+
+            // 1. Match in cached jobs
+            val jobsJson = geoPrefs.getString("CACHED_JOBS_JSON", null)
+            if (!jobsJson.isNullOrBlank()) {
+                val type = object : com.google.gson.reflect.TypeToken<List<com.example.geoalarm.network.JobItem>>() {}.type
+                val jobs: List<com.example.geoalarm.network.JobItem> = com.google.gson.Gson().fromJson(jobsJson, type)
+                val match = jobs.find { it.jobId.equals(trimmed, ignoreCase = true) }
+                if (match != null) {
+                    val title = match.jobTitle?.trim()
+                    if (!title.isNullOrBlank()) return title
+                    val addr = match.address?.trim()
+                    if (!addr.isNullOrBlank()) return addr
+                }
+            }
+
+            // 2. Match in cached accommodation
+            val accJson = geoPrefs.getString("CACHED_ACCOMMODATION_JSON", null)
+            if (!accJson.isNullOrBlank()) {
+                val acc = com.google.gson.Gson().fromJson(accJson, com.example.geoalarm.network.AccommodationItem::class.java)
+                if (acc != null && (acc.id.equals(trimmed, ignoreCase = true) || acc.code?.equals(trimmed, ignoreCase = true) == true)) {
+                    val name = acc.name?.trim()
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed resolving site name for $jobId: ${e.message}")
+        }
+
+        // 3. Fallback: If it's a UUID, never show the raw UUID string in user-facing notification
+        return if (trimmed.length >= 32 && trimmed.contains("-")) {
+            "Assigned Worksite"
+        } else {
+            trimmed
+        }
+    }
+
     @Synchronized
     fun showClockInNotification(context: Context, jobId: String, isAuto: Boolean = false) {
         val key = "CLOCK_IN"
@@ -57,8 +102,9 @@ object WorkNotificationManager {
         }
         lastNotifiedStateKey = key
 
+        val siteName = resolveSiteName(context, jobId)
         val title = if (isAuto) "Work Time Auto-Started" else "Work Time Started"
-        val message = "Shift tracking active for $jobId. Attendance & payroll running."
+        val message = "Shift tracking active for $siteName. Attendance & payroll running."
         showNotification(context, NOTIF_ID_CLOCK_IN, title, message)
     }
 
@@ -67,11 +113,12 @@ object WorkNotificationManager {
         val key = "CLOCK_OUT"
         lastNotifiedStateKey = key
 
+        val siteName = resolveSiteName(context, jobId)
         val title = "Work Time Ended — Shift Ended"
         val message = if (durationStr.isNotEmpty()) {
-            "Shift ended for $jobId. Worked: $durationStr. Attendance recorded."
+            "Shift ended for $siteName. Worked: $durationStr. Attendance recorded."
         } else {
-            "Shift ended for $jobId. Attendance recorded."
+            "Shift ended for $siteName. Attendance recorded."
         }
         showNotification(context, NOTIF_ID_CLOCK_OUT, title, message)
     }
@@ -85,8 +132,9 @@ object WorkNotificationManager {
         }
         lastNotifiedStateKey = key
 
+        val siteName = resolveSiteName(context, jobId)
         val title = "Entered Worksite"
-        val message = "You have arrived inside $jobId perimeter."
+        val message = "You have arrived inside $siteName perimeter."
         showNotification(context, NOTIF_ID_GEOFENCE_ENTRY, title, message)
     }
 
@@ -99,14 +147,16 @@ object WorkNotificationManager {
         }
         lastNotifiedStateKey = key
 
+        val siteName = resolveSiteName(context, jobId)
         val title = "Left Worksite Perimeter"
-        val message = "You have exited $jobId boundary."
+        val message = "You have exited $siteName boundary."
         showNotification(context, NOTIF_ID_GEOFENCE_EXIT, title, message)
     }
 
     @Synchronized
     fun showShiftScheduleNotification(context: Context, jobName: String, timeText: String) {
-        val title = "Shift Started: $jobName"
+        val siteName = resolveSiteName(context, jobName)
+        val title = "Shift Started: $siteName"
         showNotification(context, NOTIF_ID_SHIFT_SCHEDULE, title, timeText)
     }
 

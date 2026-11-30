@@ -80,16 +80,6 @@ class LocationStateReceiver : BroadcastReceiver() {
         }
 
         // Location is currently OFF
-        // If worker is clocked out, never sound alarm
-        if (!isClockedIn) {
-            Log.d(TAG, "Worker is Clocked Out (Sleep Mode). Ignoring location OFF.")
-            sharedPrefs.edit().putBoolean("LAST_LOCATION_STATE", false).apply()
-            return
-        }
-
-        // 2. ACCOMMODATION & OFF-DUTY CHECK
-        // If worker is at accommodation or outside shift schedule, allow turning GPS off freely!
-        val wasInsideStay = sharedPrefs.getBoolean("WAS_INSIDE_STAY", false)
         val geoPrefs = context.getSharedPreferences("GeoPrefs", Context.MODE_PRIVATE)
         val cachedJobsJson = geoPrefs.getString("CACHED_JOBS_JSON", null)
         val cachedJobs: List<JobItem> = if (cachedJobsJson != null) {
@@ -99,26 +89,20 @@ class LocationStateReceiver : BroadcastReceiver() {
             } catch (_: Exception) { emptyList() }
         } else emptyList()
 
-        val isWithinShift = if (cachedJobs.isNotEmpty()) {
-            ShiftScheduleHelper.isAnyJobWithinShiftHours(cachedJobs)
-        } else {
-            true // default to true if no schedule
-        }
+        val isOffDay = ShiftScheduleHelper.isTodayOffDay(context)
+        val isWorkTime = !isOffDay && ShiftScheduleHelper.isAnyJobWithinShiftHours(cachedJobs)
 
-        if (wasInsideStay || !isWithinShift) {
-            Log.d(TAG, "Worker turned GPS off while at accommodation or outside shift hours. Auto-ending shift cleanly. No alarm.")
+        if (!isWorkTime) {
+            Log.d(TAG, "Location is OFF outside assigned shift hours. No alarm.")
             sharedPrefs.edit()
-                .putBoolean("IS_CLOCKED_IN", false)
-                .putBoolean("IS_SYSTEM_ARMED", false)
                 .putBoolean("LAST_LOCATION_STATE", false)
                 .apply()
             AlarmController.stopAlarm(context)
-            EventReporter.addLocalLog("GPS switched off at accommodation/off-duty. Shift auto-ended cleanly.")
             return
         }
 
-        // If already reported OFF, don't repeat alarm or message
-        if (lastReportedState == false) {
+        // If already reported OFF and alarm is already sounding, don't duplicate
+        if (lastReportedState == false && AlarmController.isAlarmActive) {
             Log.d(TAG, "Location is already OFF and reported. Suppressing duplicate alert.")
             return
         }
@@ -132,15 +116,15 @@ class LocationStateReceiver : BroadcastReceiver() {
             val stillOn = stillGps || stillNet
 
             if (!stillOn) {
-                val stillClockedIn = sharedPrefs.getBoolean("IS_CLOCKED_IN", false)
-                val stillInsideStay = sharedPrefs.getBoolean("WAS_INSIDE_STAY", false)
+                val stillOffDay = ShiftScheduleHelper.isTodayOffDay(context)
+                val stillWorkTime = !stillOffDay && ShiftScheduleHelper.isAnyJobWithinShiftHours(cachedJobs)
 
-                if (stillClockedIn && !stillInsideStay) {
-                    Log.e(TAG, "Confirmed Location is OFF while Clocked In! Triggering Alarm & Event...")
+                if (stillWorkTime) {
+                    Log.e(TAG, "Confirmed Location is OFF during Work Hours! Triggering Alarm & Event...")
                     sharedPrefs.edit().putBoolean("LAST_LOCATION_STATE", false).apply()
 
                     Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(context, "⚠ Location is OFF! Please enable GPS.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "⚠ Location is OFF during work hours! Please enable GPS.", Toast.LENGTH_LONG).show()
                     }
 
                     // Instant Siren & Lockscreen Full-Screen Alarm

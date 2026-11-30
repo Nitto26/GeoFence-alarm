@@ -161,16 +161,24 @@ class AlarmActivity : AppCompatActivity() {
     }
 
     private fun checkLocationStatusAndDismissIfResolved() {
-        val sharedPrefs = getSharedPreferences("GeoAlarmPrefs", Context.MODE_PRIVATE)
-        val wasInsideStay = sharedPrefs.getBoolean("WAS_INSIDE_STAY", false)
-        val isClockedIn = sharedPrefs.getBoolean("IS_CLOCKED_IN", false)
+        val geoPrefs = getSharedPreferences("GeoPrefs", Context.MODE_PRIVATE)
+        val cachedJobsJson = geoPrefs.getString("CACHED_JOBS_JSON", null)
+        val cachedJobs: List<com.example.geoalarm.network.JobItem> = if (cachedJobsJson != null) {
+            try {
+                val type = object : com.google.gson.reflect.TypeToken<List<com.example.geoalarm.network.JobItem>>() {}.type
+                com.google.gson.Gson().fromJson(cachedJobsJson, type) ?: emptyList()
+            } catch (_: Exception) { emptyList() }
+        } else emptyList()
+
+        val isOffDay = ShiftScheduleHelper.isTodayOffDay(this)
+        val isWorkTime = !isOffDay && ShiftScheduleHelper.isAnyJobWithinShiftHours(cachedJobs)
 
         if (isLocationServiceOn()) {
             Toast.makeText(this, "✓ Location restored! Resuming tracking...", Toast.LENGTH_LONG).show()
             AlarmController.stopAlarm(this)
             finish()
-        } else if (wasInsideStay || !isClockedIn) {
-            Log.d("AlarmActivity", "Worker at accommodation or clocked out. Dismissing alarm.")
+        } else if (!isWorkTime) {
+            Log.d("AlarmActivity", "Outside assigned work hours. Dismissing alarm.")
             AlarmController.stopAlarm(this)
             finish()
         }

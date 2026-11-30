@@ -209,32 +209,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun pauseAndAccumulateDailyWorkTime(sharedPrefs: SharedPreferences) {
-        val clockInTime = sharedPrefs.getLong("CLOCK_IN_TIMESTAMP", 0L)
-        val todayYmd = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val savedDate = sharedPrefs.getString("DAILY_WORKED_DATE", "")
-        val prevAccumulated = if (savedDate == todayYmd) sharedPrefs.getLong("DAILY_WORKED_MILLIS", 0L) else 0L
-
-        val sessionElapsed = if (clockInTime > 0L) {
-            Math.max(0L, System.currentTimeMillis() - clockInTime)
-        } else 0L
-
-        sharedPrefs.edit()
-            .putString("DAILY_WORKED_DATE", todayYmd)
-            .putLong("DAILY_WORKED_MILLIS", prevAccumulated + sessionElapsed)
-            .putLong("CLOCK_IN_TIMESTAMP", 0L)
-            .apply()
+        ShiftScheduleHelper.pauseAndAccumulateDailyWorkTime(sharedPrefs)
     }
 
     private fun startOrResumeDailyWorkTime(sharedPrefs: SharedPreferences, now: Long) {
-        val todayYmd = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val savedDate = sharedPrefs.getString("DAILY_WORKED_DATE", "")
-        val editor = sharedPrefs.edit()
-        if (savedDate != todayYmd) {
-            editor.putString("DAILY_WORKED_DATE", todayYmd)
-            editor.putLong("DAILY_WORKED_MILLIS", 0L)
-        }
-        editor.putLong("CLOCK_IN_TIMESTAMP", now)
-        editor.apply()
+        ShiftScheduleHelper.startOrResumeDailyWorkTime(sharedPrefs, now)
     }
 
     // Live Clock & Status Ticker
@@ -1554,8 +1533,17 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             // 2. Arm Geofences for active jobs
             if (liveJobs.isNotEmpty()) {
                 liveJobs.forEach { job ->
-                    if (job.location.isNotEmpty()) {
-                        armJobGeofence(job.jobId, LatLng(job.location[0].latitude, job.location[0].longitude), 100f)
+                    if (!job.boundaryMissing) {
+                        val centerPoint = if (job.geofenceCircle?.center != null) {
+                            LatLng(job.geofenceCircle.center.lat, job.geofenceCircle.center.lng)
+                        } else if (job.location.isNotEmpty()) {
+                            LatLng(job.location[0].latitude, job.location[0].longitude)
+                        } else null
+
+                        val radius = job.geofenceCircle?.radiusM?.toFloat() ?: 100f
+                        if (centerPoint != null) {
+                            armJobGeofence(job.jobId, centerPoint, radius)
+                        }
                     }
                 }
             }
@@ -1742,68 +1730,129 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
         // 1. Plot Assigned Worksite Jobs (Blue Polygons and Azure Pins)
         jobs.forEach { job ->
-            val polygonPoints = job.location.map { LatLng(it.latitude, it.longitude) }
+            if (job.boundaryMissing) {
+                // Missing boundary: show in schedule, but do NOT draw polygon and do NOT arm geofence
+                val centerPoint = if (job.geofenceCircle?.center != null) {
+                    LatLng(job.geofenceCircle.center.lat, job.geofenceCircle.center.lng)
+                } else if (job.location.isNotEmpty()) {
+                    LatLng(job.location[0].latitude, job.location[0].longitude)
+                } else null
 
-            if (polygonPoints.isNotEmpty()) {
-                hasPoints = true
-                polygonPoints.forEach { boundsBuilder.include(it) }
-
-                // Draw Worksite Polygon Zone
-                if (polygonPoints.size >= 3) {
-                    map.addPolygon(
-                        PolygonOptions()
-                            .addAll(polygonPoints)
-                            .strokeColor(Color.parseColor("#0052CC"))
-                            .fillColor(Color.argb(45, 0, 82, 204))
-                            .strokeWidth(5f)
+                if (centerPoint != null) {
+                    hasPoints = true
+                    boundsBuilder.include(centerPoint)
+                    val marker = map.addMarker(
+                        MarkerOptions()
+                            .position(centerPoint)
+                            .title(job.jobTitle ?: job.jobId)
+                            .snippet("Worksite: ${job.jobId} (Boundary Pending)")
+                            .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE))
                     )
+                    if (marker != null) {
+                        worksiteMarkers[job.jobId] = marker
+                    }
+                }
+            } else {
+                val boundary = job.boundary
+                val outerPoints: List<LatLng> = if (boundary != null && boundary.coordinates.isNotEmpty()) {
+                    GeofenceHelper.ringToLatLng(boundary.coordinates[0])
+                } else {
+                    job.location.map { LatLng(it.latitude, it.longitude) }
                 }
 
-                // Add Worksite Pin
-                val centerPoint = polygonPoints[0]
-                val marker = map.addMarker(
-                    MarkerOptions()
-                        .position(centerPoint)
-                        .title(job.jobTitle ?: job.jobId)
-                        .snippet("Worksite: ${job.jobId}")
-                        .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE))
-                )
-                if (marker != null) {
-                    worksiteMarkers[job.jobId] = marker
-                }
+                if (outerPoints.isNotEmpty()) {
+                    hasPoints = true
+                    outerPoints.forEach { boundsBuilder.include(it) }
 
-                armJobGeofence(job.jobId, centerPoint, 100f)
+                    // Draw Worksite Polygon Zone with holes
+                    if (outerPoints.size >= 3) {
+                        val polyOptions = PolygonOptions()
+                            .addAll(outerPoints)
+                            .strokeColor(0xFF2563EB.toInt())
+                            .fillColor(0x332563EB.toInt())
+                            .strokeWidth(4f)
+                            .clickable(false)
+
+                        boundary?.coordinates?.drop(1)?.forEach { holeRing ->
+                            val holePoints = GeofenceHelper.ringToLatLng(holeRing)
+                            if (holePoints.size >= 3) {
+                                polyOptions.addHole(holePoints)
+                            }
+                        }
+                        map.addPolygon(polyOptions)
+                    }
+
+                    // Add Worksite Pin
+                    val centerPoint = if (job.geofenceCircle?.center != null) {
+                        LatLng(job.geofenceCircle.center.lat, job.geofenceCircle.center.lng)
+                    } else {
+                        outerPoints[0]
+                    }
+
+                    val marker = map.addMarker(
+                        MarkerOptions()
+                            .position(centerPoint)
+                            .title(job.jobTitle ?: job.jobId)
+                            .snippet("Worksite: ${job.jobId}")
+                            .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE))
+                    )
+                    if (marker != null) {
+                        worksiteMarkers[job.jobId] = marker
+                    }
+
+                    val radius = job.geofenceCircle?.radiusM?.toFloat() ?: 100f
+                    armJobGeofence(job.jobId, centerPoint, radius)
+                }
             }
         }
 
         // 2. Plot Worker Accommodation from Website ONLY (Orange Marker & Orange Perimeter)
         val acc = liveAccommodation
-        if (acc != null && acc.location.isNotEmpty()) {
-            val accPoints = acc.location.map { LatLng(it.latitude, it.longitude) }
-            val accCenter = accPoints[0]
-            assignedStayCenter = accCenter
-            hasPoints = true
-            accPoints.forEach { boundsBuilder.include(it) }
-
-            // Draw Orange Perimeter for Accommodation
-            if (accPoints.size >= 3) {
-                map.addPolygon(
-                    PolygonOptions()
-                        .addAll(accPoints)
-                        .strokeColor(Color.parseColor("#EA580C"))
-                        .fillColor(Color.argb(40, 234, 88, 12))
-                        .strokeWidth(5f)
-                )
+        if (acc != null) {
+            val boundary = acc.boundary
+            val accPoints: List<LatLng> = if (boundary != null && boundary.coordinates.isNotEmpty()) {
+                GeofenceHelper.ringToLatLng(boundary.coordinates[0])
+            } else {
+                acc.location.map { LatLng(it.latitude, it.longitude) }
             }
 
-            // Place Dedicated Orange Marker Pin
-            accommodationMarker = map.addMarker(
-                MarkerOptions()
-                    .position(accCenter)
-                    .title(acc.name ?: "Accommodation (Starting Point)")
-                    .snippet("Stay / Starting Point (${acc.code ?: "Stay"})")
-                    .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_ORANGE))
-            )
+            if (accPoints.isNotEmpty()) {
+                val accCenter = if (acc.geofenceCircle?.center != null) {
+                    LatLng(acc.geofenceCircle.center.lat, acc.geofenceCircle.center.lng)
+                } else {
+                    accPoints[0]
+                }
+                assignedStayCenter = accCenter
+                hasPoints = true
+                accPoints.forEach { boundsBuilder.include(it) }
+
+                // Draw Orange Perimeter for Accommodation with holes
+                if (accPoints.size >= 3) {
+                    val polyOptions = PolygonOptions()
+                        .addAll(accPoints)
+                        .strokeColor(0xFFEA580C.toInt())
+                        .fillColor(0x33EA580C.toInt())
+                        .strokeWidth(4f)
+                        .clickable(false)
+
+                    boundary?.coordinates?.drop(1)?.forEach { holeRing ->
+                        val holePoints = GeofenceHelper.ringToLatLng(holeRing)
+                        if (holePoints.size >= 3) {
+                            polyOptions.addHole(holePoints)
+                        }
+                    }
+                    map.addPolygon(polyOptions)
+                }
+
+                // Place Dedicated Orange Marker Pin
+                accommodationMarker = map.addMarker(
+                    MarkerOptions()
+                        .position(accCenter)
+                        .title(acc.name ?: "Accommodation (Starting Point)")
+                        .snippet("Stay / Starting Point (${acc.code ?: "Stay"})")
+                        .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_ORANGE))
+                )
+            }
         }
 
         if (hasPoints) {
@@ -1955,24 +2004,76 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         if (!hasLocationPermission() || jobs.isEmpty()) return
 
         val geofenceList = mutableListOf<Geofence>()
-        for (job in jobs) {
-            if (job.location.isNotEmpty()) {
-                var latSum = 0.0
-                var lngSum = 0.0
-                for (pt in job.location) {
-                    latSum += pt.latitude
-                    lngSum += pt.longitude
+        if (jobs.isNotEmpty()) {
+            for (job in jobs) {
+                if (job.boundaryMissing) {
+                    continue // Do not arm geofence for missing boundary
                 }
-                val centerLat = latSum / job.location.size
-                val centerLng = lngSum / job.location.size
+                val centerLat: Double
+                val centerLng: Double
+                val radius: Float
+                if (job.geofenceCircle?.center != null) {
+                    centerLat = job.geofenceCircle.center.lat
+                    centerLng = job.geofenceCircle.center.lng
+                    radius = job.geofenceCircle.radiusM.toFloat()
+                } else if (job.location.isNotEmpty()) {
+                    var latSum = 0.0
+                    var lngSum = 0.0
+                    for (pt in job.location) {
+                        latSum += pt.latitude
+                        lngSum += pt.longitude
+                    }
+                    centerLat = latSum / job.location.size
+                    centerLng = lngSum / job.location.size
+                    radius = 100f
+                } else {
+                    continue
+                }
 
                 val geofence = Geofence.Builder()
                     .setRequestId(job.jobId)
-                    .setCircularRegion(centerLat, centerLng, 100f)
+                    .setCircularRegion(centerLat, centerLng, radius)
                     .setExpirationDuration(Geofence.NEVER_EXPIRE)
                     .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
                     .build()
                 geofenceList.add(geofence)
+            }
+        }
+
+        // Also arm accommodation geofence for OS-level departure clock-in & return clock-out
+        val acc = liveAccommodation ?: GeofenceHelper.getOrResolveAccommodation(this)
+        if (acc != null) {
+            val centerLat: Double
+            val centerLng: Double
+            val radius: Float
+            if (acc.geofenceCircle?.center != null) {
+                centerLat = acc.geofenceCircle.center.lat
+                centerLng = acc.geofenceCircle.center.lng
+                radius = acc.geofenceCircle.radiusM.toFloat()
+            } else if (acc.location.isNotEmpty()) {
+                var latSum = 0.0
+                var lngSum = 0.0
+                for (pt in acc.location) {
+                    latSum += pt.latitude
+                    lngSum += pt.longitude
+                }
+                centerLat = latSum / acc.location.size
+                centerLng = lngSum / acc.location.size
+                radius = 100f
+            } else {
+                centerLat = 0.0
+                centerLng = 0.0
+                radius = 0f
+            }
+
+            if (radius > 0f) {
+                val accGeofence = Geofence.Builder()
+                    .setRequestId("GEOFENCE_ACCOMMODATION")
+                    .setCircularRegion(centerLat, centerLng, radius)
+                    .setExpirationDuration(Geofence.NEVER_EXPIRE)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
+                    .build()
+                geofenceList.add(accGeofence)
             }
         }
 
@@ -3121,44 +3222,40 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 )
                 EventReporter.addLocalLog("Departed Accommodation: $accId")
 
-                val userPrefs = getSharedPreferences("UserPrefs", Context.MODE_PRIVATE)
-                val workerType = userPrefs.getString("WORKER_TYPE", "") ?: ""
-                val workerDesig = userPrefs.getString("WORKER_DESIGNATION", loggedInWorkerDesignation) ?: loggedInWorkerDesignation
-                val isDriver = workerType.contains("driver", ignoreCase = true) || workerDesig.contains("driver", ignoreCase = true)
+                // Clock in when user exits accommodation ONLY during assigned work shift hours
+                if (!isClockedIn) {
+                    val isOffDay = ShiftScheduleHelper.isTodayOffDay(this)
+                    val isWorkTime = !isOffDay && ShiftScheduleHelper.isAnyJobWithinShiftHours(liveJobs)
 
-                if (isDriver) {
-                    // Driver: Payable hours start on departure from accommodation (Item 16)
-                    if (!isClockedIn) {
-                        if (ShiftScheduleHelper.isAnyJobWithinShiftHours(liveJobs)) {
-                            val now = System.currentTimeMillis()
-                            val primaryJobId = liveJobs.firstOrNull()?.jobId ?: loggedInWorkerId
-                            startOrResumeDailyWorkTime(sharedPrefs, now)
-                            sharedPrefs.edit()
-                                .putBoolean("IS_CLOCKED_IN", true)
-                                .putBoolean("IS_SYSTEM_ARMED", true)
-                                .putString("ACTIVE_JOB_ID", primaryJobId)
-                                .apply()
+                    if (isWorkTime) {
+                        val now = System.currentTimeMillis()
+                        val primaryJobId = liveJobs.firstOrNull { it.siteType != "accommodation" && it.isStartingPoint != true }?.jobId
+                            ?: liveJobs.firstOrNull()?.jobId
+                            ?: loggedInWorkerId
+                        startOrResumeDailyWorkTime(sharedPrefs, now)
+                        sharedPrefs.edit()
+                            .putBoolean("IS_CLOCKED_IN", true)
+                            .putBoolean("IS_SYSTEM_ARMED", true)
+                            .putString("ACTIVE_JOB_ID", primaryJobId)
+                            .apply()
 
-                            startTimeMillis = now
-                            updateClockInOutUi(true)
-                            WorkNotificationManager.showClockInNotification(this, primaryJobId, isAuto = true)
-                            EventReporter.reportEvent(
-                                context = this,
-                                eventType = "clock_in",
-                                jobId = primaryJobId,
-                                latitude = lat,
-                                longitude = lng
-                            )
-                            EventReporter.addLocalLog("Shift Auto-Started (Driver): Exited stay accommodation. Payroll tracking active.")
-                            startRadarServiceSafely()
-                            return
-                        } else {
-                            Log.d(TAG, "Driver stay departure detected, but outside scheduled shift hours. Clock-in skipped.")
-                        }
+                        startTimeMillis = now
+                        updateClockInOutUi(true)
+                        WorkNotificationManager.showClockInNotification(this, primaryJobId, isAuto = true)
+                        EventReporter.reportEvent(
+                            context = this,
+                            eventType = "clock_in",
+                            jobId = primaryJobId,
+                            latitude = lat,
+                            longitude = lng
+                        )
+                        EventReporter.addLocalLog("Shift Auto-Started: Exited accommodation during work hours. Payroll tracking active.")
+                        startRadarServiceSafely()
+                        return
+                    } else {
+                        Log.d(TAG, "Accommodation departure detected, but outside scheduled shift hours. Clock-in skipped.")
+                        EventReporter.addLocalLog("Departed accommodation outside shift hours. Clock-in skipped.")
                     }
-                } else {
-                    // Regular worker: Payable hours start on entering worksite, NOT on leaving accommodation (Item 15)
-                    Log.d(TAG, "Regular worker departed accommodation. Logged movement event. Payroll will start upon worksite entry.")
                 }
             }
         }
@@ -3222,6 +3319,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     override fun onResume() {
         super.onResume()
+        ShiftScheduleHelper.checkLocationAndTriggerAlarmIfWorkTime(this)
         if (isInternalFlow) {
             isInternalFlow = false
             unlockApp()

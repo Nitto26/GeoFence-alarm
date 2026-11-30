@@ -52,6 +52,9 @@ object SyncEngine {
     private val periodicSyncRunnable = object : Runnable {
         override fun run() {
             appContext?.let { ctx ->
+                // Check if currently within work hours and GPS is OFF -> trigger alarm
+                com.example.geoalarm.ShiftScheduleHelper.checkLocationAndTriggerAlarmIfWorkTime(ctx)
+
                 if (isOnlineNow(ctx)) {
                     val db = LocalEventDatabaseHelper.getInstance(ctx)
                     val (_, _, unsynced) = db.getStats()
@@ -381,6 +384,11 @@ object SyncEngine {
             }
 
             if (body.changes.isNotEmpty()) {
+                val deleteOps = body.changes.filter { it.op.equals("DELETE", ignoreCase = true) }
+                if (deleteOps.isNotEmpty()) {
+                    applyDeletes(appCtx, deleteOps)
+                }
+
                 val snapshotEntities = body.changes.mapNotNull { change ->
                     if (change.op.equals("DELETE", ignoreCase = true)) {
                         null
@@ -393,7 +401,9 @@ object SyncEngine {
                         )
                     }
                 }
-                applyEntities(appCtx, snapshotEntities)
+                if (snapshotEntities.isNotEmpty()) {
+                    applyEntities(appCtx, snapshotEntities)
+                }
             }
 
             geoPrefs.edit().putLong(KEY_CURSOR, body.nextCursor).apply()
@@ -561,7 +571,8 @@ object SyncEngine {
                 name = accommodationPayload.name,
                 address = accommodationPayload.address ?: "Living Quarters",
                 location = accCoords,
-                geofenceCircle = accommodationPayload.geofenceCircle
+                geofenceCircle = accommodationPayload.geofenceCircle,
+                boundary = accommodationPayload.boundary
             )
 
             geoPrefs.edit()
@@ -626,7 +637,9 @@ object SyncEngine {
                     schedulePeriod = todayPlan?.workDate,
                     scheduledDate = todayPlan?.workDate,
                     date = todayPlan?.workDate,
-                    geofenceCircle = rawJob.geofenceCircle
+                    geofenceCircle = rawJob.geofenceCircle,
+                    boundary = rawJob.boundary,
+                    boundaryMissing = rawJob.boundaryMissing
                 )
             })
         } else if (scheduleItems.isNotEmpty()) {
@@ -663,6 +676,85 @@ object SyncEngine {
         // Notify active activities to refresh UI with fresh server data immediately
         mainHandler.post {
             onDataUpdatedListener?.invoke()
+        }
+    }
+
+    /**
+     * Handles DELETE operations from delta sync.
+     * Deletes for entities the app has never seen or already purged are safe no-ops.
+     */
+    private fun applyDeletes(context: Context, deleteOps: List<SyncChangeItem>) {
+        val geoPrefs = context.getSharedPreferences(PREFS_GEO, Context.MODE_PRIVATE)
+        val editor = geoPrefs.edit()
+        var changed = false
+
+        for (op in deleteOps) {
+            val entityType = op.entityType.uppercase()
+            val entityId = op.entityId
+
+            when (entityType) {
+                "JOB" -> {
+                    val jobsJson = geoPrefs.getString("CACHED_JOBS_JSON", null)
+                    if (!jobsJson.isNullOrEmpty()) {
+                        try {
+                            val type = object : com.google.gson.reflect.TypeToken<List<JobItem>>() {}.type
+                            val list: List<JobItem> = gson.fromJson(jobsJson, type) ?: emptyList()
+                            val filtered = list.filterNot { it.jobId == entityId }
+                            if (filtered.size != list.size) {
+                                editor.putString("CACHED_JOBS_JSON", gson.toJson(filtered))
+                                changed = true
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+                "SCHEDULE_ITEM" -> {
+                    val schedJson = geoPrefs.getString("CACHED_SCHEDULE_ITEMS_JSON", null)
+                    if (!schedJson.isNullOrEmpty()) {
+                        try {
+                            val type = object : com.google.gson.reflect.TypeToken<List<ScheduleItemPayload>>() {}.type
+                            val list: List<ScheduleItemPayload> = gson.fromJson(schedJson, type) ?: emptyList()
+                            val filtered = list.filterNot { it.scheduledWorkId == entityId || it.jobId == entityId }
+                            if (filtered.size != list.size) {
+                                editor.putString("CACHED_SCHEDULE_ITEMS_JSON", gson.toJson(filtered))
+                                changed = true
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+                "DAY_PLAN" -> {
+                    val dpJson = geoPrefs.getString("CACHED_DAY_PLANS_JSON", null)
+                    if (!dpJson.isNullOrEmpty()) {
+                        try {
+                            val type = object : com.google.gson.reflect.TypeToken<List<DayPlanPayload>>() {}.type
+                            val list: List<DayPlanPayload> = gson.fromJson(dpJson, type) ?: emptyList()
+                            val filtered = list.filterNot { it.workDate == entityId }
+                            if (filtered.size != list.size) {
+                                editor.putString("CACHED_DAY_PLANS_JSON", gson.toJson(filtered))
+                                changed = true
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+                "ACCOMMODATION" -> {
+                    val accJson = geoPrefs.getString("CACHED_ACCOMMODATION_JSON", null)
+                    if (!accJson.isNullOrEmpty()) {
+                        try {
+                            val acc = gson.fromJson(accJson, AccommodationItem::class.java)
+                            if (acc.id == entityId || acc.code == entityId) {
+                                editor.remove("CACHED_ACCOMMODATION_JSON")
+                                changed = true
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+
+        if (changed) {
+            editor.apply()
+            mainHandler.post {
+                onDataUpdatedListener?.invoke()
+            }
         }
     }
 

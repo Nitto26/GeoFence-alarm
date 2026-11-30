@@ -44,32 +44,11 @@ class RadarService : Service() {
     private var consecutiveExitCount = 0
 
     private fun pauseAndAccumulateDailyWorkTime(sharedPrefs: SharedPreferences) {
-        val clockInTime = sharedPrefs.getLong("CLOCK_IN_TIMESTAMP", 0L)
-        val todayYmd = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val savedDate = sharedPrefs.getString("DAILY_WORKED_DATE", "")
-        val prevAccumulated = if (savedDate == todayYmd) sharedPrefs.getLong("DAILY_WORKED_MILLIS", 0L) else 0L
-
-        val sessionElapsed = if (clockInTime > 0L) {
-            Math.max(0L, System.currentTimeMillis() - clockInTime)
-        } else 0L
-
-        sharedPrefs.edit()
-            .putString("DAILY_WORKED_DATE", todayYmd)
-            .putLong("DAILY_WORKED_MILLIS", prevAccumulated + sessionElapsed)
-            .putLong("CLOCK_IN_TIMESTAMP", 0L)
-            .apply()
+        ShiftScheduleHelper.pauseAndAccumulateDailyWorkTime(sharedPrefs)
     }
 
     private fun startOrResumeDailyWorkTime(sharedPrefs: SharedPreferences, now: Long) {
-        val todayYmd = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val savedDate = sharedPrefs.getString("DAILY_WORKED_DATE", "")
-        val editor = sharedPrefs.edit()
-        if (savedDate != todayYmd) {
-            editor.putString("DAILY_WORKED_DATE", todayYmd)
-            editor.putLong("DAILY_WORKED_MILLIS", 0L)
-        }
-        editor.putLong("CLOCK_IN_TIMESTAMP", now)
-        editor.apply()
+        ShiftScheduleHelper.startOrResumeDailyWorkTime(sharedPrefs, now)
     }
 
     companion object {
@@ -153,9 +132,10 @@ class RadarService : Service() {
         val sharedPrefs = getSharedPreferences("GeoAlarmPrefs", Context.MODE_PRIVATE)
         val isClockedIn = sharedPrefs.getBoolean("IS_CLOCKED_IN", false)
         val activeJobId = sharedPrefs.getString("ACTIVE_JOB_ID", "Assigned Worksite") ?: "Assigned Worksite"
+        val siteName = WorkNotificationManager.resolveSiteName(this, activeJobId)
 
-        val title = if (isClockedIn) "Shift Active • $activeJobId" else "Travel Radar Active"
-        val text = if (isClockedIn) "Attendance & payroll tracking running in background" else "Monitoring departure and worksite arrival..."
+        val title = if (isClockedIn) "Shift Active • $siteName" else "Travel Radar Active"
+        val text = if (isClockedIn) "Attendance & payroll tracking active at $siteName" else "Monitoring departure and worksite arrival..."
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -463,51 +443,47 @@ class RadarService : Service() {
                 )
                 EventReporter.addLocalLog("Departed Accommodation: $accId")
 
-                val userPrefs = getSharedPreferences("UserPrefs", Context.MODE_PRIVATE)
-                val workerType = userPrefs.getString("WORKER_TYPE", "") ?: ""
-                val workerDesig = userPrefs.getString("WORKER_DESIGNATION", "") ?: ""
-                val isDriver = workerType.contains("driver", ignoreCase = true) || workerDesig.contains("driver", ignoreCase = true)
+                // Clock in when user exits accommodation ONLY during assigned work shift hours
+                if (!isClockedIn) {
+                    val isOffDay = ShiftScheduleHelper.isTodayOffDay(this)
+                    val isWorkTime = !isOffDay && ShiftScheduleHelper.isAnyJobWithinShiftHours(jobs)
 
-                if (isDriver) {
-                    // Driver: Payable hours start on departure from accommodation (Item 16)
-                    if (!isClockedIn) {
-                        if (ShiftScheduleHelper.isAnyJobWithinShiftHours(jobs)) {
-                            val now = System.currentTimeMillis()
-                            val primaryJobId = jobs.firstOrNull()?.jobId ?: "Assigned Worksite"
-                            startOrResumeDailyWorkTime(sharedPrefs, now)
-                            sharedPrefs.edit()
-                                .putBoolean("IS_CLOCKED_IN", true)
-                                .putBoolean("IS_SYSTEM_ARMED", true)
-                                .putString("ACTIVE_JOB_ID", primaryJobId)
-                                .apply()
+                    if (isWorkTime) {
+                        val now = System.currentTimeMillis()
+                        val primaryJobId = jobs.firstOrNull { it.siteType != "accommodation" && it.isStartingPoint != true }?.jobId
+                            ?: jobs.firstOrNull()?.jobId
+                            ?: "Assigned Worksite"
+                        startOrResumeDailyWorkTime(sharedPrefs, now)
+                        sharedPrefs.edit()
+                            .putBoolean("IS_CLOCKED_IN", true)
+                            .putBoolean("IS_SYSTEM_ARMED", true)
+                            .putString("ACTIVE_JOB_ID", primaryJobId)
+                            .apply()
 
-                            updateForegroundNotification()
-                            WorkNotificationManager.showClockInNotification(this, primaryJobId, isAuto = true)
+                        updateForegroundNotification()
+                        WorkNotificationManager.showClockInNotification(this, primaryJobId, isAuto = true)
 
-                            EventReporter.reportEvent(
-                                context = this,
-                                eventType = "clock_in",
-                                jobId = primaryJobId,
-                                latitude = lat,
-                                longitude = lng
-                            )
-                            EventReporter.addLocalLog("Shift Auto-Started (Driver): Exited accommodation. Payroll timer active.")
+                        EventReporter.reportEvent(
+                            context = this,
+                            eventType = "clock_in",
+                            jobId = primaryJobId,
+                            latitude = lat,
+                            longitude = lng
+                        )
+                        EventReporter.addLocalLog("Shift Auto-Started: Exited accommodation during work hours. Payroll timer active.")
 
-                            val stateIntent = Intent(GeofenceBroadcastReceiver.ACTION_WORK_STATE_CHANGED).apply {
-                                putExtra("IS_CLOCKED_IN", true)
-                                putExtra("CLOCK_IN_TIMESTAMP", now)
-                                putExtra("ACTIVE_JOB_ID", primaryJobId)
-                                setPackage(packageName)
-                            }
-                            sendBroadcast(stateIntent)
-                            return
-                        } else {
-                            Log.d(TAG, "Driver stay departure detected, but current time is outside shift schedule. Auto clock-in skipped.")
+                        val stateIntent = Intent(GeofenceBroadcastReceiver.ACTION_WORK_STATE_CHANGED).apply {
+                            putExtra("IS_CLOCKED_IN", true)
+                            putExtra("CLOCK_IN_TIMESTAMP", now)
+                            putExtra("ACTIVE_JOB_ID", primaryJobId)
+                            setPackage(packageName)
                         }
+                        sendBroadcast(stateIntent)
+                        return
+                    } else {
+                        Log.d(TAG, "Accommodation departure detected, but outside scheduled shift hours. Clock-in skipped.")
+                        EventReporter.addLocalLog("Departed accommodation outside shift hours. Clock-in skipped.")
                     }
-                } else {
-                    // Regular worker: Payable hours start on entering worksite, NOT on leaving accommodation (Item 15)
-                    Log.d(TAG, "Regular worker departed accommodation. Logged movement event. Payroll will start upon worksite entry.")
                 }
             }
         }
