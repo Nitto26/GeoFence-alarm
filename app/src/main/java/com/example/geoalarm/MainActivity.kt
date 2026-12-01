@@ -1548,18 +1548,8 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 }
             }
 
-            val eventLat = currentGpsLocation?.latitude ?: assignedStayCenter?.latitude ?: (if (liveJobs.isNotEmpty() && liveJobs[0].location.isNotEmpty()) liveJobs[0].location[0].latitude else 0.0)
-            val eventLng = currentGpsLocation?.longitude ?: assignedStayCenter?.longitude ?: (if (liveJobs.isNotEmpty() && liveJobs[0].location.isNotEmpty()) liveJobs[0].location[0].longitude else 0.0)
-
-            // 3. Dispatch Clock In event (stored locally and synced)
-            EventReporter.reportEvent(
-                context = this,
-                eventType = "clock_in",
-                jobId = activeJobId,
-                latitude = eventLat,
-                longitude = eventLng
-            )
-            EventReporter.addLocalLog("Worker Clocked In. Background radar & geofences armed.")
+            // 3. Shift tracking started (Real ENTRY events are recorded only when GPS fix confirms arrival inside worksite boundary)
+            EventReporter.addLocalLog("Worker Clocked In. Background radar & geofences armed (waiting for GPS arrival).")
 
             // OS-Level Notification for Clock In
             WorkNotificationManager.showClockInNotification(this, activeJobId, isAuto = false)
@@ -1598,17 +1588,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             // 3. Stop any ringing alarms
             AlarmController.stopAlarm(this)
 
-            val eventLat = currentGpsLocation?.latitude ?: assignedStayCenter?.latitude ?: (if (liveJobs.isNotEmpty() && liveJobs[0].location.isNotEmpty()) liveJobs[0].location[0].latitude else 0.0)
-            val eventLng = currentGpsLocation?.longitude ?: assignedStayCenter?.longitude ?: (if (liveJobs.isNotEmpty() && liveJobs[0].location.isNotEmpty()) liveJobs[0].location[0].longitude else 0.0)
-
-            // 4. Dispatch Clock Out event (stored locally and synced)
-            EventReporter.reportEvent(
-                context = this,
-                eventType = "clock_out",
-                jobId = activeJobId,
-                latitude = eventLat,
-                longitude = eventLng
-            )
+            // 4. Shift tracking stopped (Real EXIT events are recorded only when GPS fix confirms departure from boundary)
             EventReporter.addLocalLog("Worker Clocked Out. System entered sleep mode.")
 
             // OS-Level Notification for Clock Out

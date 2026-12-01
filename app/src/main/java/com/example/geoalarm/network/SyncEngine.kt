@@ -211,34 +211,27 @@ object SyncEngine {
                             sanitizeUuid(record.jobId)
                         }
 
-                        // Resolve coordinates if 0.0
+                        // Real GPS coordinates boundary check (never fabricate fallback coordinates)
                         var lat: Double? = if (record.latitude != 0.0 || record.longitude != 0.0) record.latitude else null
                         var lng: Double? = if (record.latitude != 0.0 || record.longitude != 0.0) record.longitude else null
 
-                        if (lat == null || lng == null) {
-                            val fallback = getFallbackCoordinates(appCtx, record.jobId, isAccommodation)
-                            if (fallback != null) {
-                                lat = fallback.first
-                                lng = fallback.second
-                            }
-                        }
-
-                        // Coordinates boundary check
                         if (lat != null && (lat < -90.0 || lat > 90.0)) lat = null
                         if (lng != null && (lng < -180.0 || lng > 180.0)) lng = null
 
                         val sanitizedEventId = sanitizeUuid(record.eventUuid) ?: UUID.randomUUID().toString()
                         val isoTimestamp = ensureIsoUtc(record.timestamp)
+                        val fixTimestamp = record.locationCapturedAtUtc ?: (if (lat != null && lng != null) isoTimestamp else null)
+                        val realAccuracy = if (record.accuracyMeters > 0f) record.accuracyMeters else null
 
                         MobileEventItem(
                             eventId = sanitizedEventId,
                             eventType = safeEventType,
                             eventTimestampUtc = isoTimestamp,
-                            locationCapturedAtUtc = if (lat != null && lng != null) isoTimestamp else null,
+                            locationCapturedAtUtc = fixTimestamp,
                             latitude = lat,
                             longitude = lng,
-                            accuracyMeters = 5.0f,
-                            isMockLocation = isMock,
+                            accuracyMeters = realAccuracy,
+                            isMockLocation = record.isMockLocation || isMock,
                             sequenceNumber = record.id.toInt(),
                             jobId = finalJobId,
                             jobItemId = null,

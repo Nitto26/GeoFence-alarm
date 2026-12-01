@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import android.os.IBinder
@@ -42,6 +43,7 @@ class RadarService : Service() {
     private var lastPingTimestamp = 0L
     private var lastInsideJobId: String? = null
     private var consecutiveExitCount = 0
+    private var currentPollingIntervalMs = 0L
 
     private fun pauseAndAccumulateDailyWorkTime(sharedPrefs: SharedPreferences) {
         ShiftScheduleHelper.pauseAndAccumulateDailyWorkTime(sharedPrefs)
@@ -171,13 +173,7 @@ class RadarService : Service() {
                 fusedLocationClient.removeLocationUpdates(locationCallback)
             } catch (_: Exception) {}
         }
-
-        // Battery optimization: 10s interval, min 2m displacement, batching with max delay 10s
-        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 10000)
-            .setMinUpdateIntervalMillis(5000)
-            .setMinUpdateDistanceMeters(2f)
-            .setMaxUpdateDelayMillis(10000)
-            .build()
+        currentPollingIntervalMs = 0L
 
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(locationResult: LocationResult) {
@@ -188,18 +184,26 @@ class RadarService : Service() {
                 val jobs = loadCachedJobs()
                 val accommodation = loadCachedAccommodation()
 
+                val geoPrefs = getSharedPreferences("GeoPrefs", Context.MODE_PRIVATE)
+                val confirmPollingSec = geoPrefs.getInt("CONFIRM_POLLING_S", 300)
+                val pingIntervalMillis = confirmPollingSec * 1000L
+
                 for (location in locationResult.locations) {
+                    val fixUtc = EventReporter.getIsoTimestamp(Date(location.time))
                     if (GeofenceHelper.isLocationSpoofed(location)) {
-                        Log.e(TAG, "🚨 Mock location detected in RadarService! Dropping GPS ping.")
+                        Log.e(TAG, "🚨 Mock location detected in RadarService! Reporting mock location event.")
                         WorkNotificationManager.showMockLocationAlertNotification(this@RadarService)
                         EventReporter.reportEvent(
                             context = this@RadarService,
                             eventType = "mock_location_detected",
                             jobId = currentJobId,
                             latitude = location.latitude,
-                            longitude = location.longitude
+                            longitude = location.longitude,
+                            accuracyMeters = location.accuracy,
+                            locationCapturedAtUtc = fixUtc,
+                            isMockLocation = true
                         )
-                        EventReporter.addLocalLog("Security Violation: Mock GPS fix dropped in RadarService.")
+                        EventReporter.addLocalLog("Security Violation: Mock GPS fix reported (lat=${location.latitude}, lng=${location.longitude}).")
                         continue
                     }
 
@@ -208,36 +212,81 @@ class RadarService : Service() {
                         continue
                     }
 
-                    val lat = location.latitude
-                    val lng = location.longitude
                     val now = System.currentTimeMillis()
 
                     // 1. Process Background Worksite Arrival and Stay Departure Radar
-                    processLocationAgainstJobsAndStay(lat, lng, jobs, accommodation)
+                    processLocationAgainstJobsAndStay(location, jobs, accommodation)
 
-                    // 2. Periodic Silent Ping Dispatching every 30 seconds if Clocked In (NO NOTIFICATION)
-                    if (isClockedIn && (now - lastPingTimestamp >= 30_000L)) {
+                    // 2. Adaptive GPS polling: adjust interval if inside worksite vs traveling/approaching
+                    adjustAdaptivePollingInterval()
+
+                    // 3. Periodic Silent Ping Dispatching every SETTINGS.confirmation_polling_interval_s (default 300s = 5m)
+                    if (isClockedIn && (now - lastPingTimestamp >= pingIntervalMillis)) {
                         lastPingTimestamp = now
                         EventReporter.reportEvent(
                             context = this@RadarService,
                             eventType = "ping",
                             jobId = currentJobId,
-                            latitude = lat,
-                            longitude = lng
+                            latitude = location.latitude,
+                            longitude = location.longitude,
+                            accuracyMeters = location.accuracy,
+                            locationCapturedAtUtc = fixUtc,
+                            isMockLocation = false
                         )
                     }
                 }
             }
         }
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-            try {
-                fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper())
-                Log.d(TAG, "RadarService location updates active (battery-optimized adaptive interval, high accuracy)")
-                sampleLocationImmediately()
-            } catch (e: SecurityException) {
-                Log.e(TAG, "SecurityException requesting location updates: ${e.message}")
+        // Start with adaptive interval (approaching/traveling vs confirmed inside site)
+        adjustAdaptivePollingInterval()
+        sampleLocationImmediately()
+    }
+
+    /**
+     * Dynamically adjusts GPS polling frequency based on worker state and server SETTINGS:
+     * - Inside worksite (lastInsideJobId != null): confirmation_polling_interval_s (default 300s)
+     * - Traveling / approaching (lastInsideJobId == null): approach_polling_interval_s (default 60s)
+     */
+    private fun adjustAdaptivePollingInterval() {
+        val geoPrefs = getSharedPreferences("GeoPrefs", Context.MODE_PRIVATE)
+        val approachSec = geoPrefs.getInt("APPROACH_POLLING_S", 60).coerceAtLeast(15)
+        val confirmSec = geoPrefs.getInt("CONFIRM_POLLING_S", 300).coerceAtLeast(30)
+
+        val isInsideSite = lastInsideJobId != null
+        val targetIntervalMs = if (isInsideSite) confirmSec * 1000L else approachSec * 1000L
+
+        if (targetIntervalMs != currentPollingIntervalMs) {
+            requestLocationUpdatesWithInterval(targetIntervalMs, isInsideSite)
+        }
+    }
+
+    private fun requestLocationUpdatesWithInterval(intervalMs: Long, isInsideSite: Boolean) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        if (!::locationCallback.isInitialized) return
+
+        try {
+            if (currentPollingIntervalMs != 0L) {
+                fusedLocationClient.removeLocationUpdates(locationCallback)
             }
+
+            val minUpdateMs = (intervalMs / 2).coerceAtLeast(10_000L)
+            val minDistanceMeters = if (isInsideSite) 10f else 5f
+
+            val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+                .setMinUpdateIntervalMillis(minUpdateMs)
+                .setMinUpdateDistanceMeters(minDistanceMeters)
+                .setMaxUpdateDelayMillis(intervalMs)
+                .build()
+
+            fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper())
+            currentPollingIntervalMs = intervalMs
+            val modeLabel = if (isInsideSite) "ON-SITE CONFIRMATION" else "APPROACH / TRANSIT"
+            Log.d(TAG, "Adaptive GPS Polling switched to $modeLabel (${intervalMs / 1000}s interval, ${minDistanceMeters}m min displacement)")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "SecurityException requesting adaptive location updates: ${e.message}")
         }
     }
 
@@ -249,7 +298,8 @@ class RadarService : Service() {
                     Log.d(TAG, "Sampled immediate location in RadarService: (${location.latitude}, ${location.longitude})")
                     val jobs = loadCachedJobs()
                     val accommodation = loadCachedAccommodation()
-                    processLocationAgainstJobsAndStay(location.latitude, location.longitude, jobs, accommodation)
+                    processLocationAgainstJobsAndStay(location, jobs, accommodation)
+                    adjustAdaptivePollingInterval()
                 }
             }
         } catch (e: SecurityException) {
@@ -259,11 +309,15 @@ class RadarService : Service() {
 
 
     private fun processLocationAgainstJobsAndStay(
-        lat: Double,
-        lng: Double,
+        location: Location,
         jobs: List<JobItem>,
         accommodation: AccommodationItem?
     ) {
+        val lat = location.latitude
+        val lng = location.longitude
+        val accuracy = location.accuracy
+        val fixUtc = EventReporter.getIsoTimestamp(Date(location.time))
+
         val sharedPrefs = getSharedPreferences("GeoAlarmPrefs", Context.MODE_PRIVATE)
         val isClockedIn = sharedPrefs.getBoolean("IS_CLOCKED_IN", false)
         val wasInsideStay = sharedPrefs.getBoolean("WAS_INSIDE_STAY", false)
@@ -299,17 +353,12 @@ class RadarService : Service() {
 
                         EventReporter.reportEvent(
                             context = this,
-                            eventType = "clock_in",
-                            jobId = jobId,
-                            latitude = lat,
-                            longitude = lng
-                        )
-                        EventReporter.reportEvent(
-                            context = this,
                             eventType = "entry",
                             jobId = jobId,
                             latitude = lat,
-                            longitude = lng
+                            longitude = lng,
+                            accuracyMeters = accuracy,
+                            locationCapturedAtUtc = fixUtc
                         )
                         EventReporter.addLocalLog("Background Arrival: Work time started at $jobId.")
 
@@ -331,7 +380,9 @@ class RadarService : Service() {
                         eventType = "entry",
                         jobId = jobId,
                         latitude = lat,
-                        longitude = lng
+                        longitude = lng,
+                        accuracyMeters = accuracy,
+                        locationCapturedAtUtc = fixUtc
                     )
                     EventReporter.addLocalLog("Worksite Entry: Inside $jobId.")
                 }
@@ -358,7 +409,9 @@ class RadarService : Service() {
                     eventType = "exit",
                     jobId = exitedJobId,
                     latitude = lat,
-                    longitude = lng
+                    longitude = lng,
+                    accuracyMeters = accuracy,
+                    locationCapturedAtUtc = fixUtc
                 )
                 EventReporter.addLocalLog("Worksite boundary exit ($exitedJobId)")
             }
@@ -378,7 +431,9 @@ class RadarService : Service() {
                         eventType = "accommodation_entry",
                         jobId = accId,
                         latitude = lat,
-                        longitude = lng
+                        longitude = lng,
+                        accuracyMeters = accuracy,
+                        locationCapturedAtUtc = fixUtc
                     )
                     EventReporter.addLocalLog("Arrived at Accommodation: $accId")
                 }
@@ -410,14 +465,6 @@ class RadarService : Service() {
 
                     updateForegroundNotification()
                     WorkNotificationManager.showClockOutNotification(this, activeJobId, formattedDuration)
-
-                    EventReporter.reportEvent(
-                        context = this,
-                        eventType = "clock_out",
-                        jobId = activeJobId,
-                        latitude = lat,
-                        longitude = lng
-                    )
                     EventReporter.addLocalLog("Shift Auto-Ended: Returned to accommodation. Payroll paused.")
 
                     val stateIntent = Intent(GeofenceBroadcastReceiver.ACTION_WORK_STATE_CHANGED).apply {
@@ -439,7 +486,9 @@ class RadarService : Service() {
                     eventType = "accommodation_exit",
                     jobId = accId,
                     latitude = lat,
-                    longitude = lng
+                    longitude = lng,
+                    accuracyMeters = accuracy,
+                    locationCapturedAtUtc = fixUtc
                 )
                 EventReporter.addLocalLog("Departed Accommodation: $accId")
 
@@ -462,14 +511,6 @@ class RadarService : Service() {
 
                         updateForegroundNotification()
                         WorkNotificationManager.showClockInNotification(this, primaryJobId, isAuto = true)
-
-                        EventReporter.reportEvent(
-                            context = this,
-                            eventType = "clock_in",
-                            jobId = primaryJobId,
-                            latitude = lat,
-                            longitude = lng
-                        )
                         EventReporter.addLocalLog("Shift Auto-Started: Exited accommodation during work hours. Payroll timer active.")
 
                         val stateIntent = Intent(GeofenceBroadcastReceiver.ACTION_WORK_STATE_CHANGED).apply {

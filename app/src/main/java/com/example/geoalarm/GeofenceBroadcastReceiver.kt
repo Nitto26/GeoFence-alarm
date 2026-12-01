@@ -112,7 +112,6 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                                 .apply()
 
                             WorkNotificationManager.showClockInNotification(context, primaryJobId, isAuto = true)
-                            EventReporter.reportEvent(context = context, eventType = "clock_in", jobId = primaryJobId, latitude = lat, longitude = lng)
                             EventReporter.addLocalLog("Shift Auto-Started: Exited accommodation during work hours. Payroll timer active.")
 
                             val serviceIntent = Intent(context, RadarService::class.java)
@@ -157,7 +156,6 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                             .apply()
 
                         WorkNotificationManager.showClockOutNotification(context, activeJobId, formattedDuration)
-                        EventReporter.reportEvent(context = context, eventType = "clock_out", jobId = activeJobId, latitude = lat, longitude = lng)
                         EventReporter.addLocalLog("Shift Auto-Ended: Returned to accommodation. Payroll paused.")
 
                         val stateIntent = Intent(ACTION_WORK_STATE_CHANGED).apply {

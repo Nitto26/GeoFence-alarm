@@ -32,8 +32,7 @@ class LoginActivity : AppCompatActivity() {
     private val TAG = "LoginActivity"
     private var isPasswordVisible = false
 
-    // Brute-force rate limiting: 5 consecutive failures triggers 30-second lockout
-    private var failedLoginAttempts = 0
+    // Server-enforced account lockout timestamp (parsed from 403 ACCOUNT_LOCKED)
     private var lockoutUntilTimestamp = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -176,7 +175,6 @@ class LoginActivity : AppCompatActivity() {
                             val employee = body.employee
 
                             // Reset rate limiter on successful authentication
-                            failedLoginAttempts = 0
                             lockoutUntilTimestamp = 0L
 
                             // Save session authorization tokens in secure preferences
@@ -213,14 +211,6 @@ class LoginActivity : AppCompatActivity() {
                                 proceedToMain(workerId, workerName)
                             }
                         } else {
-                            // Record failed attempt for rate limiting
-                            failedLoginAttempts++
-                            if (failedLoginAttempts >= 5) {
-                                lockoutUntilTimestamp = System.currentTimeMillis() + 30_000L
-                                failedLoginAttempts = 0
-                                Toast.makeText(this@LoginActivity, "Too many failed login attempts. Locked for 30 seconds.", Toast.LENGTH_LONG).show()
-                            }
-
                             // Parse server error message from RFC 7807 problem json
                             val statusCode = response.code()
                             var errorMsg = when (statusCode) {

@@ -20,7 +20,10 @@ data class LocalEventRecord(
     val createdAtEpoch: Long,
     val isSynced: Boolean,
     val syncedAt: String?,
-    val isOffline: Boolean = false
+    val isOffline: Boolean = false,
+    val accuracyMeters: Float = 0.0f,
+    val locationCapturedAtUtc: String? = null,
+    val isMockLocation: Boolean = false
 )
 
 class LocalEventDatabaseHelper private constructor(context: Context) :
@@ -29,7 +32,7 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
     companion object {
         private const val TAG = "LocalEventDb"
         private const val DATABASE_NAME = "GeoAlarmLocalCache.db"
-        private const val DATABASE_VERSION = 3
+        private const val DATABASE_VERSION = 4
 
         const val TABLE_EVENTS = "local_events"
         const val COL_ID = "id"
@@ -43,6 +46,9 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
         const val COL_IS_SYNCED = "is_synced"
         const val COL_SYNCED_AT = "synced_at"
         const val COL_IS_OFFLINE = "is_offline"
+        const val COL_ACCURACY = "accuracy_meters"
+        const val COL_LOCATION_CAPTURED_AT = "location_captured_at_utc"
+        const val COL_IS_MOCK = "is_mock_location"
 
         // 3 Days in milliseconds: 3 * 24 * 60 * 60 * 1000 = 259,200,000 ms
         const val THREE_DAYS_MILLIS = 3 * 24 * 60 * 60 * 1000L
@@ -70,7 +76,10 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
                 $COL_CREATED_AT_EPOCH INTEGER NOT NULL,
                 $COL_IS_SYNCED INTEGER NOT NULL DEFAULT 0,
                 $COL_SYNCED_AT TEXT,
-                $COL_IS_OFFLINE INTEGER NOT NULL DEFAULT 0
+                $COL_IS_OFFLINE INTEGER NOT NULL DEFAULT 0,
+                $COL_ACCURACY REAL DEFAULT 0.0,
+                $COL_LOCATION_CAPTURED_AT TEXT,
+                $COL_IS_MOCK INTEGER NOT NULL DEFAULT 0
             )
         """.trimIndent()
         db.execSQL(createTableQuery)
@@ -85,10 +94,16 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
         } catch (_: Exception) {}
         try {
             db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_IS_OFFLINE INTEGER DEFAULT 0")
-        } catch (_: Exception) {
-            db.execSQL("DROP TABLE IF EXISTS $TABLE_EVENTS")
-            onCreate(db)
-        }
+        } catch (_: Exception) {}
+        try {
+            db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_ACCURACY REAL DEFAULT 0.0")
+        } catch (_: Exception) {}
+        try {
+            db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_LOCATION_CAPTURED_AT TEXT")
+        } catch (_: Exception) {}
+        try {
+            db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_IS_MOCK INTEGER DEFAULT 0")
+        } catch (_: Exception) {}
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -98,6 +113,15 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
         } catch (_: Exception) {}
         try {
             db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_IS_OFFLINE INTEGER DEFAULT 0")
+        } catch (_: Exception) {}
+        try {
+            db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_ACCURACY REAL DEFAULT 0.0")
+        } catch (_: Exception) {}
+        try {
+            db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_LOCATION_CAPTURED_AT TEXT")
+        } catch (_: Exception) {}
+        try {
+            db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN $COL_IS_MOCK INTEGER DEFAULT 0")
         } catch (_: Exception) {}
     }
 
@@ -112,7 +136,10 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
         timestamp: String,
         isSynced: Boolean = false,
         isOffline: Boolean = false,
-        eventUuid: String = java.util.UUID.randomUUID().toString()
+        eventUuid: String = java.util.UUID.randomUUID().toString(),
+        accuracyMeters: Float = 0.0f,
+        locationCapturedAtUtc: String? = null,
+        isMockLocation: Boolean = false
     ): Long {
         val db = writableDatabase
         val now = System.currentTimeMillis()
@@ -132,10 +159,13 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
             put(COL_IS_SYNCED, if (isSynced) 1 else 0)
             put(COL_SYNCED_AT, if (isSynced) getFormattedDate(now) else null)
             put(COL_IS_OFFLINE, if (isOffline) 1 else 0)
+            put(COL_ACCURACY, accuracyMeters)
+            put(COL_LOCATION_CAPTURED_AT, locationCapturedAtUtc)
+            put(COL_IS_MOCK, if (isMockLocation) 1 else 0)
         }
 
         val id = db.insert(TABLE_EVENTS, null, values)
-        Log.d(TAG, "Stored local event id=$id ($eventType, synced=$isSynced, isOffline=$isOffline, uuid=$eventUuid)")
+        Log.d(TAG, "Stored local event id=$id ($eventType, synced=$isSynced, isOffline=$isOffline, acc=$accuracyMeters, mock=$isMockLocation, uuid=$eventUuid)")
         return id
     }
 
@@ -240,6 +270,13 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
         val uuidIndex = c.getColumnIndex(COL_EVENT_UUID)
         val uuid = if (uuidIndex >= 0 && !c.isNull(uuidIndex)) c.getString(uuidIndex) else java.util.UUID.randomUUID().toString()
 
+        val accIndex = c.getColumnIndex(COL_ACCURACY)
+        val accuracy = if (accIndex >= 0 && !c.isNull(accIndex)) c.getFloat(accIndex) else 0.0f
+        val capIndex = c.getColumnIndex(COL_LOCATION_CAPTURED_AT)
+        val capturedAt = if (capIndex >= 0 && !c.isNull(capIndex)) c.getString(capIndex) else null
+        val mockIndex = c.getColumnIndex(COL_IS_MOCK)
+        val isMock = if (mockIndex >= 0) c.getInt(mockIndex) == 1 else false
+
         return LocalEventRecord(
             id = c.getLong(c.getColumnIndexOrThrow(COL_ID)),
             eventUuid = uuid,
@@ -251,7 +288,10 @@ class LocalEventDatabaseHelper private constructor(context: Context) :
             createdAtEpoch = c.getLong(c.getColumnIndexOrThrow(COL_CREATED_AT_EPOCH)),
             isSynced = c.getInt(c.getColumnIndexOrThrow(COL_IS_SYNCED)) == 1,
             syncedAt = c.getString(c.getColumnIndexOrThrow(COL_SYNCED_AT)),
-            isOffline = isOff
+            isOffline = isOff,
+            accuracyMeters = accuracy,
+            locationCapturedAtUtc = capturedAt,
+            isMockLocation = isMock
         )
     }
 

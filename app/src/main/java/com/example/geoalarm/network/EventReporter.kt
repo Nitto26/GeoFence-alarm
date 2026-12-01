@@ -45,7 +45,10 @@ object EventReporter {
         jobId: String? = null,
         latitude: Double = 0.0,
         longitude: Double = 0.0,
-        eventTimestamp: Long? = null
+        eventTimestamp: Long? = null,
+        accuracyMeters: Float = 0.0f,
+        locationCapturedAtUtc: String? = null,
+        isMockLocation: Boolean = false
     ) {
         val now = System.currentTimeMillis()
         val normalizedJobId = jobId?.trim()?.ifEmpty { null }
@@ -57,10 +60,11 @@ object EventReporter {
 
         val isAccom = eventType.lowercase().contains("accommodation") || eventType.lowercase().contains("camp")
         val effectiveJobId = if (isAccom && normalizedJobId == null) "ACCOMMODATION" else normalizedJobId
+        val effectiveIsMock = isMockLocation || eventType.lowercase().contains("mock")
 
         val normalizedEventType = when (eventType.lowercase().trim()) {
-            "entry", "clock_in", "accommodation_entry", "camp_entry" -> "ENTRY"
-            "exit", "clock_out", "accommodation_exit", "camp_exit" -> "EXIT"
+            "entry", "accommodation_entry", "camp_entry" -> "ENTRY"
+            "exit", "accommodation_exit", "camp_exit" -> "EXIT"
             "ping", "mock_location_detected" -> "PING"
             "location_service_off", "gps_off", "location_disabled" -> "LOCATION_DISABLED"
             "location_service_on", "gps_on", "location_enabled" -> "LOCATION_ENABLED"
@@ -115,7 +119,8 @@ object EventReporter {
         val eventDate = if (eventTimestamp != null && eventTimestamp > 0L) Date(eventTimestamp) else Date()
         val isoTimestamp = getIsoTimestamp(eventDate)
         val displayJob = normalizedJobId ?: "Device"
-        addLocalLog("Event recorded: $normalizedEventType ($displayJob)")
+        val mockTag = if (effectiveIsMock) " [MOCK]" else ""
+        addLocalLog("Event recorded: $normalizedEventType ($displayJob)$mockTag")
 
         try {
             // 1. ALWAYS persist event to 3-day local SQLite database first
@@ -128,9 +133,12 @@ object EventReporter {
                 longitude = longitude,
                 timestamp = isoTimestamp,
                 isSynced = false,
-                isOffline = isCurrentlyOffline
+                isOffline = isCurrentlyOffline,
+                accuracyMeters = accuracyMeters,
+                locationCapturedAtUtc = locationCapturedAtUtc ?: (if (latitude != 0.0 || longitude != 0.0) isoTimestamp else null),
+                isMockLocation = effectiveIsMock
             )
-            Log.d(TAG, "Persisted event $recordId locally ($normalizedEventType, offline=$isCurrentlyOffline, ts=$isoTimestamp). Triggering auto-sync...")
+            Log.d(TAG, "Persisted event $recordId locally ($normalizedEventType, offline=$isCurrentlyOffline, ts=$isoTimestamp, acc=$accuracyMeters, mock=$effectiveIsMock). Triggering auto-sync...")
 
             // 2. Trigger auto-sync engine (flushes immediately if online, holds safely if offline)
             SyncEngine.triggerSync(context)
