@@ -22,6 +22,8 @@ lint-baseline.xml
 # Local configuration & secrets
 local.properties
 /local.properties
+keystore.properties
+/keystore.properties
 *.keystore
 *.jks
 

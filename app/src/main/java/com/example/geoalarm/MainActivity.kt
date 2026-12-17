@@ -406,6 +406,15 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         }
 
+        findViewById<LinearLayout>(R.id.llMapHeader)?.let { header ->
+            ViewCompat.setOnApplyWindowInsetsListener(header) { view, insets ->
+                val statusBarTop = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+                val extraTop = (resources.displayMetrics.density * 16).toInt()
+                view.setPadding(view.paddingLeft, statusBarTop + extraTop, view.paddingRight, view.paddingBottom)
+                insets
+            }
+        }
+
         setupBottomNavigation()
         setupHomeInteractions()
         setupProfileInteractions()
@@ -420,7 +429,17 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         // Sync Initial Badge Status
         updateSyncBadgeUi(SyncEngine.getCurrentState(this))
 
-        // Initialize Google Maps fragment
+        // Initialize Google Maps renderer & fragment
+        try {
+            com.google.android.gms.maps.MapsInitializer.initialize(
+                applicationContext,
+                com.google.android.gms.maps.MapsInitializer.Renderer.LATEST
+            ) { renderer ->
+                Log.d(TAG, "Google Maps initialized with renderer: $renderer")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MapsInitializer error: ${e.message}")
+        }
         val mapFragment = supportFragmentManager.findFragmentById(R.id.mapFragment) as? SupportMapFragment
         mapFragment?.getMapAsync(this)
 
@@ -549,12 +568,19 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }
         updatePayrollDisplay()
         updateHoursWorkedDisplay()
+        if (isMapReady) {
+            renderJobsOnMap(liveJobs)
+        }
     }
 
     // ==========================================
     // BACKEND INTEGRATION: SYNC & REFRESH DATA
     // ==========================================
-    private fun syncAndRefreshServerData(showUserFeedback: Boolean = false, onComplete: (() -> Unit)? = null) {
+    private fun syncAndRefreshServerData(
+        showUserFeedback: Boolean = false,
+        isForce: Boolean = false,
+        onComplete: (() -> Unit)? = null
+    ) {
         if (showUserFeedback) {
             Toast.makeText(this, "Syncing latest data from server...", Toast.LENGTH_SHORT).show()
         }
@@ -562,8 +588,14 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         fetchPayrollData()
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val success = SyncEngine.pullSnapshot(this@MainActivity)
-            SyncEngine.triggerSync(this@MainActivity)
+            val geoPrefs = getSharedPreferences("GeoPrefs", Context.MODE_PRIVATE)
+            val cursor = geoPrefs.getLong("LAST_SYNCED_CURSOR", 0L)
+            val success = if (isForce || cursor == 0L) {
+                SyncEngine.pullSnapshot(this@MainActivity)
+            } else {
+                SyncEngine.pullDeltaChanges(this@MainActivity)
+            }
+            SyncEngine.triggerSync(this@MainActivity, isForceSync = isForce)
             withContext(Dispatchers.Main) {
                 if (success) {
                     loadCachedDataOnLaunch()
@@ -575,6 +607,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                     updateWorkerProfileViews()
                     updateHomeUiWithLiveJobs(liveJobs)
                     updateWorkCalendarWithJobs(liveJobs)
+                    checkLocationPolicyConsent()
                     EventReporter.addLocalLog("Schedule and Profile synced successfully (${liveJobs.size} worksites).")
                     if (showUserFeedback) {
                         Toast.makeText(this@MainActivity, "Data synced successfully (${liveJobs.size} worksites)!", Toast.LENGTH_SHORT).show()
@@ -587,6 +620,50 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 }
                 onComplete?.invoke()
             }
+        }
+    }
+
+    private var isConsentDialogShowing = false
+
+    private fun checkLocationPolicyConsent() {
+        val geoPrefs = getSharedPreferences("GeoPrefs", Context.MODE_PRIVATE)
+        val requiredVersion = geoPrefs.getInt("LOCATION_POLICY_VERSION", 1)
+        val acceptedVersion = geoPrefs.getInt("ACCEPTED_POLICY_VERSION", 0)
+        if (acceptedVersion >= requiredVersion || isConsentDialogShowing) return
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val res = ApiClient.apiService.getPolicyLocation("en")
+                if (res.isSuccessful && res.body() != null) {
+                    val policy = res.body()!!
+                    withContext(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed || isConsentDialogShowing) return@withContext
+                        isConsentDialogShowing = true
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle(policy.title)
+                            .setMessage(policy.body)
+                            .setCancelable(false)
+                            .setPositiveButton("I Agree") { _, _ ->
+                                isConsentDialogShowing = false
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    try {
+                                        val consentRes = ApiClient.apiService.recordConsent(
+                                            request = com.example.geoalarm.network.MobileConsentRequest(
+                                                policyVersion = policy.version,
+                                                consentedAtUtc = EventReporter.getIsoTimestamp()
+                                            )
+                                        )
+                                        if (consentRes.isSuccessful) {
+                                            geoPrefs.edit().putInt("ACCEPTED_POLICY_VERSION", policy.version).apply()
+                                            SyncEngine.triggerSync(this@MainActivity, isForceSync = true)
+                                        }
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                            .show()
+                    }
+                }
+            } catch (_: Exception) {}
         }
     }
 
@@ -1067,7 +1144,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 ivNavMap.setColorFilter(activeColor)
                 tvNavMap.setTextColor(activeColor)
                 tvNavMap.paint.isFakeBoldText = true
-                if (isMapReady && liveJobs.isNotEmpty()) {
+                if (isMapReady) {
                     renderJobsOnMap(liveJobs)
                 }
             }
@@ -1140,13 +1217,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         val ivRefreshData = findViewById<ImageView>(R.id.ivRefreshData)
 
         ivRefreshData?.setOnClickListener {
-            syncAndRefreshServerData(showUserFeedback = true)
+            syncAndRefreshServerData(showUserFeedback = true, isForce = true)
         }
 
-        // Tap Sync Badge to trigger immediate sync attempt
+        // Tap Sync Badge to trigger immediate force sync attempt
         layoutSyncBadge?.setOnClickListener {
-            syncAndRefreshServerData(showUserFeedback = true)
-            SyncEngine.triggerSync(this, isForceSync = true)
+            syncAndRefreshServerData(showUserFeedback = true, isForce = true)
         }
 
         // Clock In / Clock Out Toggle Button Handler
@@ -1664,11 +1740,13 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
         enableUserLocation()
 
-        if (liveJobs.isNotEmpty()) {
+        if (liveJobs.isNotEmpty() || liveAccommodation != null) {
             renderJobsOnMap(liveJobs)
         } else {
-            val defaultLoc = assignedStayCenter ?: (if (liveJobs.isNotEmpty() && liveJobs[0].location.isNotEmpty()) LatLng(liveJobs[0].location[0].latitude, liveJobs[0].location[0].longitude) else LatLng(0.0, 0.0))
-            mMap?.moveCamera(CameraUpdateFactory.newLatLngZoom(defaultLoc, 15f))
+            val defaultLoc = currentGpsLocation ?: assignedStayCenter
+            if (defaultLoc != null) {
+                mMap?.moveCamera(CameraUpdateFactory.newLatLngZoom(defaultLoc, 15f))
+            }
         }
 
         // GPS Recenter Button - Centers camera directly on user's live GPS location
@@ -1711,7 +1789,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         // 1. Plot Assigned Worksite Jobs (Blue Polygons and Azure Pins)
         jobs.forEach { job ->
             if (job.boundaryMissing) {
-                // Missing boundary: show in schedule, but do NOT draw polygon and do NOT arm geofence
                 val centerPoint = if (job.geofenceCircle?.center != null) {
                     LatLng(job.geofenceCircle.center.lat, job.geofenceCircle.center.lng)
                 } else if (job.location.isNotEmpty()) {
@@ -1792,8 +1869,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             val boundary = acc.boundary
             val accPoints: List<LatLng> = if (boundary != null && boundary.coordinates.isNotEmpty()) {
                 GeofenceHelper.ringToLatLng(boundary.coordinates[0])
-            } else {
+            } else if (acc.location.isNotEmpty()) {
                 acc.location.map { LatLng(it.latitude, it.longitude) }
+            } else if (acc.geofenceCircle?.center != null) {
+                listOf(LatLng(acc.geofenceCircle.center.lat, acc.geofenceCircle.center.lng))
+            } else {
+                emptyList()
             }
 
             if (accPoints.isNotEmpty()) {
@@ -1838,7 +1919,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         if (hasPoints) {
             try {
                 val bounds = boundsBuilder.build()
-                map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120))
+                if (bounds.northeast == bounds.southwest) {
+                    map.animateCamera(CameraUpdateFactory.newLatLngZoom(bounds.northeast, 16f))
+                } else {
+                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120))
+                }
             } catch (e: Exception) {
                 val stayCenter = assignedStayCenter
                 if (stayCenter != null) {

@@ -57,7 +57,7 @@ class LoginActivity : AppCompatActivity() {
                 input.setText(ApiClient.getBaseUrl())
                 AlertDialog.Builder(this)
                     .setTitle("Cloud Backend Server URL (Debug Only)")
-                    .setMessage("Active Render Server. Allowed domains: *.onrender.com")
+                    .setMessage("Active Production Server: ${ApiClient.DEFAULT_BASE_URL}")
                     .setView(input)
                     .setPositiveButton("Save & Switch") { _, _ ->
                         val newUrl = input.text.toString().trim()

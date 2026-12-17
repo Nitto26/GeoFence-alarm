@@ -20,11 +20,13 @@ object ApiClient {
     private const val PREFS_NAME = "ServerSettingsPrefs"
     private const val KEY_BASE_URL = "BASE_URL"
     
-    // Built-in Render Production Backend URL
-    const val DEFAULT_RENDER_URL = "https://field-worker-tracker-2.onrender.com/"
-    const val DEFAULT_BASE_URL = DEFAULT_RENDER_URL
+    // Built-in Production Backend URL from BuildConfig (Retrofit requires trailing slash)
+    val DEFAULT_BASE_URL: String
+        get() = com.example.geoalarm.BuildConfig.API_BASE_URL.trimEnd('/') + "/"
+    val DEFAULT_RENDER_URL: String
+        get() = DEFAULT_BASE_URL
 
-    private var currentBaseUrl = DEFAULT_RENDER_URL
+    private var currentBaseUrl = DEFAULT_BASE_URL
     private var retrofitInstance: Retrofit? = null
     private var cachedApiService: ApiService? = null
     private var applicationContext: Context? = null
@@ -33,7 +35,10 @@ object ApiClient {
     private fun isAllowedHost(host: String?): Boolean {
         if (host.isNullOrBlank()) return false
         val lower = host.lowercase()
-        if (lower == "field-worker-tracker-2.onrender.com" || lower == "field-worker-tracker-1.onrender.com") {
+        val configuredHost = try {
+            URI.create(DEFAULT_BASE_URL).host?.lowercase()
+        } catch (_: Exception) { null }
+        if (configuredHost != null && lower == configuredHost) {
             return true
         }
         if (com.example.geoalarm.BuildConfig.DEBUG) {
@@ -50,15 +55,14 @@ object ApiClient {
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedUrl = prefs.getString(KEY_BASE_URL, null)
 
-        // Automatically migrate if empty, invalid, or pointing to an unallowed/deprecated backend
-        currentBaseUrl = if (!savedUrl.isNullOrBlank() && isValidUrl(savedUrl) 
-            && !savedUrl.contains("sgs-field-tracker-backend.onrender.com")
-            && !savedUrl.contains("local-test-for-sgs.onrender.com")
-            && !savedUrl.contains("field-worker-tracker-1.onrender.com")) {
+        // Automatically migrate if empty, invalid, pointing to legacy Render, or missing the /api/ path
+        currentBaseUrl = if (!savedUrl.isNullOrBlank() && isValidUrl(savedUrl)
+            && !savedUrl.contains("onrender.com")
+            && (savedUrl.equals(DEFAULT_BASE_URL, ignoreCase = true) || com.example.geoalarm.BuildConfig.DEBUG)) {
             savedUrl
         } else {
-            prefs.edit().putString(KEY_BASE_URL, DEFAULT_RENDER_URL).apply()
-            DEFAULT_RENDER_URL
+            prefs.edit().putString(KEY_BASE_URL, DEFAULT_BASE_URL).apply()
+            DEFAULT_BASE_URL
         }
         
         buildRetrofit()
@@ -178,7 +182,7 @@ object ApiClient {
                         val mediaType = "application/json; charset=utf-8".toMediaType()
                         val refreshRequestBody = refreshJson.toRequestBody(mediaType)
                         val refreshReq = Request.Builder()
-                            .url(currentBaseUrl + "api/v1/mobile/auth/refresh")
+                            .url(currentBaseUrl + "v1/mobile/auth/refresh")
                             .post(refreshRequestBody)
                             .addHeader("X-Contract-Version", "1")
                             .addHeader("X-Requested-With", "XMLHttpRequest")

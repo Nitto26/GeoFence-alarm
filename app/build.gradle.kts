@@ -17,6 +17,14 @@ android {
         versionCode = 3
         versionName = "2.2"
 
+        val apiBaseUrl = (project.findProperty("FWT_API_BASE_URL") as? String)
+            ?: System.getenv("FWT_API_BASE_URL")
+            ?: error("Set FWT_API_BASE_URL, e.g. https://fieldtracker.italianplanters.com/api")
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.endsWith("/")) {
+            "FWT_API_BASE_URL must be https:// with no trailing slash"
+        }
+        buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
+
         // --- THE VAULT READER ---
         val keystoreProperties = Properties()
         val keystorePropertiesFile = rootProject.file("local.properties")
@@ -33,8 +41,29 @@ android {
         // ------------------------
     }
 
+    signingConfigs {
+        create("release") {
+            val releaseKeystoreProps = Properties()
+            val releaseKeystoreFile = rootProject.file("keystore.properties")
+            if (releaseKeystoreFile.exists()) {
+                FileInputStream(releaseKeystoreFile).use { releaseKeystoreProps.load(it) }
+                val storePath = releaseKeystoreProps.getProperty("storeFile")?.trim()
+                if (!storePath.isNullOrEmpty()) {
+                    storeFile = rootProject.file(storePath)
+                }
+                storePassword = releaseKeystoreProps.getProperty("storePassword")
+                keyAlias = releaseKeystoreProps.getProperty("keyAlias")
+                keyPassword = releaseKeystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            val releaseKeystoreFile = rootProject.file("keystore.properties")
+            if (releaseKeystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

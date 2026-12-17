@@ -13,22 +13,22 @@ interface ApiService {
     // 1. AUTHENTICATION & DEVICE BINDING
     // ==========================================
 
-    @POST("api/v1/mobile/auth/login")
+    @POST("v1/mobile/auth/login")
     suspend fun login(
         @Body request: MobileLoginRequest
     ): Response<MobileLoginResponse>
 
-    @POST("api/v1/mobile/auth/change-password")
+    @POST("v1/mobile/auth/change-password")
     suspend fun changePassword(
         @Body request: MobileChangePasswordRequest
     ): Response<Map<String, Any>>
 
-    @POST("api/v1/mobile/auth/refresh")
+    @POST("v1/mobile/auth/refresh")
     suspend fun refreshToken(
         @Body request: MobileRefreshRequest
     ): Response<MobileLoginResponse>
 
-    @POST("api/v1/mobile/auth/logout")
+    @POST("v1/mobile/auth/logout")
     suspend fun logout(
         @Body request: MobileRefreshRequest
     ): Response<Unit>
@@ -37,18 +37,18 @@ interface ApiService {
     // 2. POLICY & LOCATION CONSENT
     // ==========================================
 
-    @GET("api/v1/mobile/policy/location")
+    @GET("v1/mobile/policy/location")
     suspend fun getPolicyLocation(
         @Query("language") language: String = "en"
     ): Response<MobilePolicyResponse>
 
-    @POST("api/v1/mobile/consent")
+    @POST("v1/mobile/consent")
     suspend fun recordConsent(
         @Query("allow_password_change_pending") allowPasswordChangePending: Boolean = false,
         @Body request: MobileConsentRequest
     ): Response<Map<String, Any>>
 
-    @POST("api/v1/mobile/consent/withdraw")
+    @POST("v1/mobile/consent/withdraw")
     suspend fun withdrawConsent(
         @Query("allow_password_change_pending") allowPasswordChangePending: Boolean = false,
         @Body request: MobileConsentWithdrawRequest? = null
@@ -58,7 +58,7 @@ interface ApiService {
     // 3. DEVICE METADATA
     // ==========================================
 
-    @PUT("api/v1/mobile/device")
+    @PUT("v1/mobile/device")
     suspend fun updateDevice(
         @Query("allow_password_change_pending") allowPasswordChangePending: Boolean = false,
         @Body request: MobileDeviceUpdateRequest
@@ -68,7 +68,7 @@ interface ApiService {
     // 4. HEARTBEAT & HEALTH
     // ==========================================
 
-    @POST("api/v1/mobile/heartbeat")
+    @POST("v1/mobile/heartbeat")
     suspend fun heartbeat(
         @Body request: MobileHeartbeatRequest
     ): Response<MobileHeartbeatResponse>
@@ -77,16 +77,16 @@ interface ApiService {
     // 5. SYNCHRONIZATION ENGINE
     // ==========================================
 
-    @GET("api/v1/mobile/sync/snapshot")
+    @GET("v1/mobile/sync/snapshot")
     suspend fun getSyncSnapshot(): Response<SyncSnapshotResponse>
 
-    @GET("api/v1/mobile/sync/changes")
+    @GET("v1/mobile/sync/changes")
     suspend fun getSyncChanges(
         @Query("cursor") cursor: Long,
         @Query("limit") limit: Int = 200
     ): Response<SyncChangesResponse>
 
-    @POST("api/v1/mobile/sync/ack")
+    @POST("v1/mobile/sync/ack")
     suspend fun ackSync(
         @Body request: SyncAckRequest
     ): Response<SyncAckResponse>
@@ -95,7 +95,7 @@ interface ApiService {
     // 6. LOCATION EVENTS BATCH INGESTION
     // ==========================================
 
-    @POST("api/v1/mobile/events/batch")
+    @POST("v1/mobile/events/batch")
     suspend fun postLocationEvents(
         @Body request: EventBatchRequest
     ): Response<EventBatchResponse>
@@ -104,10 +104,10 @@ interface ApiService {
     // 7. PAYROLL & WORKER SLIPS
     // ==========================================
 
-    @GET("api/v1/mobile/me/payroll")
+    @GET("v1/mobile/me/payroll")
     suspend fun getPayrollList(): Response<List<WorkerMobilePayrollSlip>>
 
-    @GET("api/v1/mobile/me/payroll")
+    @GET("v1/mobile/me/payroll")
     suspend fun getPayrollByPeriod(
         @Query("period") period: String
     ): Response<WorkerMobilePayrollSlip>

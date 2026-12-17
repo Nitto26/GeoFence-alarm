@@ -267,8 +267,7 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                         eventType = "exit",
                         jobId = jobId,
                         latitude = lat,
-                        longitude = lng,
-                        eventTimestamp = eventTime
+                        longitude = lng
                     )
                     EventReporter.addLocalLog("⚠️ Worksite boundary exit ($jobId)")
 
