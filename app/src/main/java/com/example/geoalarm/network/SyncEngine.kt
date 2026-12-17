@@ -1,13 +1,18 @@
 package com.example.geoalarm.network
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
+import com.example.geoalarm.BuildConfig
 import com.example.geoalarm.storage.LocalEventDatabaseHelper
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
@@ -15,7 +20,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -38,12 +46,14 @@ object SyncEngine {
     private const val KEY_CURSOR = "LAST_SYNCED_CURSOR"
 
     private val scope = CoroutineScope(Dispatchers.IO)
-    private var syncJob: Job? = null
+    private val syncMutex = Mutex()
     private val gson = Gson()
 
     private val listeners = CopyOnWriteArrayList<(SyncState) -> Unit>()
     var onDataUpdatedListener: (() -> Unit)? = null
+    @Volatile
     private var isNetworkAvailable = false
+    @Volatile
     private var isCurrentlySyncing = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -146,7 +156,9 @@ object SyncEngine {
     }
 
     /**
-     * Flushes local SQLite events to POST /api/v1/mobile/events/batch according to the contract
+     * Flushes local SQLite events to POST /api/v1/mobile/events/batch according to the contract.
+     * When [isForceSync] is true, it waits for any in-flight sync to finish, flushes all events,
+     * and pulls any pending delta changes from the server.
      */
     fun triggerSync(
         context: Context,
@@ -155,158 +167,178 @@ object SyncEngine {
     ) {
         val appCtx = context.applicationContext
         if (appContext == null) {
-            init(appCtx)
+            appContext = appCtx
         }
-        if (isCurrentlySyncing) {
-            onComplete?.invoke(false, "Sync already in progress")
+
+        // For background/automatic triggers, skip if a sync is already running (it will flush the queue)
+        if (!isForceSync && isCurrentlySyncing) {
             return
         }
 
-        syncJob?.cancel()
-        syncJob = scope.launch {
-            isCurrentlySyncing = true
-            withContext(Dispatchers.Main) { notifyStateChange(appCtx) }
+        scope.launch {
+            syncMutex.withLock {
+                isCurrentlySyncing = true
+                withContext(Dispatchers.Main) { notifyStateChange(appCtx) }
 
-            val db = LocalEventDatabaseHelper.getInstance(appCtx)
-            var lastErrorMessage: String? = null
+                val db = LocalEventDatabaseHelper.getInstance(appCtx)
+                var lastErrorMessage: String? = null
 
-            try {
-                var totalSyncedThisRound = 0
-                while (true) {
-                    val unsyncedRecords = db.getUnsyncedEvents(limit = 100)
-                    if (unsyncedRecords.isEmpty()) {
-                        break
-                    }
-
-                    val currentlyOnline = isNetworkAvailable || isOnlineNow(appCtx)
-                    if (!isForceSync && !currentlyOnline) {
-                        Log.d(TAG, "Device appears offline. Holding ${unsyncedRecords.size} events in local DB.")
-                        lastErrorMessage = "Device is offline. Events queued locally."
-                        break
-                    }
-
-                    Log.d(TAG, "Flushing batch of ${unsyncedRecords.size} events to /api/v1/mobile/events/batch...")
-
-                    val eventItems = unsyncedRecords.map { record ->
-                        val rawType = record.eventType.uppercase().trim()
-                        val isAccommodation = rawType.contains("ACCOMMODATION") || rawType.contains("CAMP") || record.jobId.equals("ACCOMMODATION", ignoreCase = true)
-                        val isMock = rawType.contains("MOCK") || record.eventType.equals("MOCK_LOCATION_DETECTED", ignoreCase = true)
-
-                        val safeEventType = when {
-                            rawType == "LOCATION_DISABLED" || rawType.contains("OFF") -> "LOCATION_DISABLED"
-                            rawType == "LOCATION_ENABLED" || rawType.contains("ON") -> "LOCATION_ENABLED"
-                            rawType in listOf("ENTRY", "CLOCK_IN", "ACCOMMODATION_ENTRY", "CAMP_ENTRY") -> "ENTRY"
-                            rawType in listOf("EXIT", "CLOCK_OUT", "ACCOMMODATION_EXIT", "CAMP_EXIT") -> "EXIT"
-                            else -> "PING"
+                try {
+                    var totalSyncedThisRound = 0
+                    while (true) {
+                        val unsyncedRecords = db.getUnsyncedEvents(limit = 100)
+                        if (unsyncedRecords.isEmpty()) {
+                            break
                         }
 
-                        val cachedAccId = getCachedAccommodationId(appCtx)
-                        val finalAccommodationId: String? = if (isAccommodation) {
-                            sanitizeUuid(record.jobId) ?: cachedAccId
-                        } else null
-
-                        val finalJobId: String? = if (isAccommodation) {
-                            null
-                        } else {
-                            sanitizeUuid(record.jobId)
+                        val currentlyOnline = isNetworkAvailable || isOnlineNow(appCtx)
+                        if (!isForceSync && !currentlyOnline) {
+                            Log.d(TAG, "Device appears offline. Holding ${unsyncedRecords.size} events in local DB.")
+                            lastErrorMessage = "Device is offline. Events queued locally."
+                            break
                         }
 
-                        // Real GPS coordinates boundary check (never fabricate fallback coordinates)
-                        var lat: Double? = if (record.latitude != 0.0 || record.longitude != 0.0) record.latitude else null
-                        var lng: Double? = if (record.latitude != 0.0 || record.longitude != 0.0) record.longitude else null
+                        Log.d(TAG, "Flushing batch of ${unsyncedRecords.size} events to /api/v1/mobile/events/batch...")
 
-                        if (lat != null && (lat < -90.0 || lat > 90.0)) lat = null
-                        if (lng != null && (lng < -180.0 || lng > 180.0)) lng = null
+                        val eventItems = unsyncedRecords.map { record ->
+                            val rawType = record.eventType.uppercase().trim()
+                            val isAccommodation = rawType.contains("ACCOMMODATION") || rawType.contains("CAMP") || record.jobId.equals("ACCOMMODATION", ignoreCase = true)
+                            val isMock = rawType.contains("MOCK") || record.eventType.equals("MOCK_LOCATION_DETECTED", ignoreCase = true)
 
-                        val sanitizedEventId = sanitizeUuid(record.eventUuid) ?: UUID.randomUUID().toString()
-                        val isoTimestamp = ensureIsoUtc(record.timestamp)
-                        val fixTimestamp = record.locationCapturedAtUtc ?: (if (lat != null && lng != null) isoTimestamp else null)
-                        val realAccuracy = if (record.accuracyMeters > 0f) record.accuracyMeters else null
+                            val safeEventType = when {
+                                rawType == "LOCATION_DISABLED" || rawType.contains("OFF") -> "LOCATION_DISABLED"
+                                rawType == "LOCATION_ENABLED" || rawType.contains("ON") -> "LOCATION_ENABLED"
+                                rawType in listOf("ENTRY", "CLOCK_IN", "ACCOMMODATION_ENTRY", "CAMP_ENTRY") -> "ENTRY"
+                                rawType in listOf("EXIT", "CLOCK_OUT", "ACCOMMODATION_EXIT", "CAMP_EXIT") -> "EXIT"
+                                else -> "PING"
+                            }
 
-                        MobileEventItem(
-                            eventId = sanitizedEventId,
-                            eventType = safeEventType,
-                            eventTimestampUtc = isoTimestamp,
-                            locationCapturedAtUtc = fixTimestamp,
-                            latitude = lat,
-                            longitude = lng,
-                            accuracyMeters = realAccuracy,
-                            isMockLocation = record.isMockLocation || isMock,
-                            sequenceNumber = record.id.toInt(),
-                            jobId = finalJobId,
-                            jobItemId = null,
-                            accommodationId = finalAccommodationId
+                            val cachedAccId = getCachedAccommodationId(appCtx)
+                            val finalAccommodationId: String? = if (isAccommodation) {
+                                sanitizeUuid(record.jobId) ?: cachedAccId
+                            } else null
+
+                            val finalJobId: String? = if (isAccommodation) {
+                                null
+                            } else {
+                                sanitizeUuid(record.jobId)
+                            }
+
+                            // Real GPS coordinates boundary check (never fabricate fallback coordinates)
+                            var lat: Double? = if (record.latitude != 0.0 || record.longitude != 0.0) record.latitude else null
+                            var lng: Double? = if (record.latitude != 0.0 || record.longitude != 0.0) record.longitude else null
+
+                            if (lat != null && (lat < -90.0 || lat > 90.0)) lat = null
+                            if (lng != null && (lng < -180.0 || lng > 180.0)) lng = null
+
+                            val sanitizedEventId = sanitizeUuid(record.eventUuid) ?: UUID.randomUUID().toString()
+                            val isoTimestamp = ensureIsoUtc(record.timestamp)
+                            val fixTimestamp = record.locationCapturedAtUtc ?: (if (lat != null && lng != null) isoTimestamp else null)
+                            val realAccuracy = if (record.accuracyMeters > 0f) record.accuracyMeters else null
+
+                            MobileEventItem(
+                                eventId = sanitizedEventId,
+                                eventType = safeEventType,
+                                eventTimestampUtc = isoTimestamp,
+                                locationCapturedAtUtc = fixTimestamp,
+                                latitude = lat,
+                                longitude = lng,
+                                accuracyMeters = realAccuracy,
+                                isMockLocation = record.isMockLocation || isMock,
+                                sequenceNumber = record.id.toInt(),
+                                jobId = finalJobId,
+                                jobItemId = null,
+                                accommodationId = finalAccommodationId
+                            )
+                        }
+
+                        val request = EventBatchRequest(
+                            batchId = UUID.randomUUID().toString(),
+                            deviceClockUtc = EventReporter.getIsoTimestamp(Date()),
+                            events = eventItems
                         )
-                    }
 
-                    val request = EventBatchRequest(
-                        batchId = UUID.randomUUID().toString(),
-                        deviceClockUtc = EventReporter.getIsoTimestamp(Date()),
-                        events = eventItems
-                    )
+                        ApiClient.init(appCtx)
+                        val reqJson = gson.toJson(request)
+                        Log.d(TAG, "EventBatchRequest payload: $reqJson")
+                        val response = ApiClient.apiService.postLocationEvents(request)
 
-                    ApiClient.init(appCtx)
-                    val reqJson = gson.toJson(request)
-                    Log.d(TAG, "EventBatchRequest payload: $reqJson")
-                    val response = ApiClient.apiService.postLocationEvents(request)
+                        if (response.isSuccessful && response.body() != null) {
+                            isNetworkAvailable = true
+                            val body = response.body()!!
+                            val recordIds = unsyncedRecords.map { it.id }
+                            db.markEventsAsSynced(recordIds)
+                            totalSyncedThisRound += recordIds.size
+                            Log.d(TAG, "Synced batch of ${recordIds.size} events successfully (server cursor: ${body.latestCursor})")
 
-                    if (response.isSuccessful && response.body() != null) {
-                        isNetworkAvailable = true
-                        val body = response.body()!!
-                        val recordIds = unsyncedRecords.map { it.id }
-                        db.markEventsAsSynced(recordIds)
-                        totalSyncedThisRound += recordIds.size
-                        Log.d(TAG, "Synced batch of ${recordIds.size} events successfully (server cursor: ${body.latestCursor})")
+                            body.results.forEach { res ->
+                                if (res.status.equals("REJECTED", ignoreCase = true)) {
+                                    Log.w(TAG, "Server rejected event ${res.eventId}: ${res.reason}")
+                                }
+                            }
 
-                        body.results.forEach { res ->
-                            if (res.status.equals("REJECTED", ignoreCase = true)) {
-                                Log.w(TAG, "Server rejected event ${res.eventId}: ${res.reason}")
+                            val geoPrefs = appCtx.getSharedPreferences(PREFS_GEO, Context.MODE_PRIVATE)
+                            val storedCursor = geoPrefs.getLong(KEY_CURSOR, 0L)
+                            if (body.latestCursor > storedCursor) {
+                                pullDeltaChanges(appCtx)
+                            }
+                        } else {
+                            val code = response.code()
+                            val errBody = try { response.errorBody()?.string() } catch (ex: Exception) { null }
+                            Log.e(TAG, "Server responded with error HTTP $code on event batch: $errBody")
+
+                            if (code == 422) {
+                                // Hard schema mismatch on these specific records: purge from queue so sync does not stall forever
+                                val badIds = unsyncedRecords.map { it.id }
+                                db.markEventsAsSynced(badIds)
+                                EventReporter.addLocalLog("Schema rejected ${badIds.size} events (HTTP 422). Cleared queue.")
+                                continue
+                            } else if (code == 403) {
+                                val errCode = parseErrorCode(errBody)
+                                val errDetail = parseErrorDetail(errBody)
+                                lastErrorMessage = errDetail ?: "Server access denied (HTTP 403: ${errCode ?: "FORBIDDEN"})."
+                                EventReporter.addLocalLog("Sync blocked (HTTP 403 ${errCode ?: ""}): $lastErrorMessage")
+                                break
+                            } else if (code == 401) {
+                                lastErrorMessage = "Session expired (HTTP 401). Please log in again."
+                                EventReporter.addLocalLog("Sync auth error (HTTP 401). Re-login required.")
+                                break
+                            } else {
+                                lastErrorMessage = "Server error (HTTP $code). Retrying later."
+                                break
                             }
                         }
+                    }
 
+                    if (totalSyncedThisRound > 0) {
+                        EventReporter.addLocalLog("Synced $totalSyncedThisRound events to server")
+                    }
+
+                    // On Force Sync, also pull latest delta changes (or full snapshot if cursor == 0)
+                    if (isForceSync && lastErrorMessage == null) {
                         val geoPrefs = appCtx.getSharedPreferences(PREFS_GEO, Context.MODE_PRIVATE)
-                        val storedCursor = geoPrefs.getLong(KEY_CURSOR, 0L)
-                        if (body.latestCursor > storedCursor) {
+                        val cursor = geoPrefs.getLong(KEY_CURSOR, 0L)
+                        if (cursor == 0L) {
+                            pullSnapshot(appCtx)
+                        } else {
                             pullDeltaChanges(appCtx)
                         }
-                    } else {
-                        val code = response.code()
-                        val errBody = try { response.errorBody()?.string() } catch (ex: Exception) { null }
-                        Log.e(TAG, "Server responded with error HTTP $code on event batch: $errBody")
-
-                        if (code == 422) {
-                            // Hard schema mismatch on these specific records: purge from queue so sync does not stall forever
-                            val badIds = unsyncedRecords.map { it.id }
-                            db.markEventsAsSynced(badIds)
-                            EventReporter.addLocalLog("Schema rejected ${badIds.size} events (HTTP 422). Cleared queue.")
-                            continue
-                        } else if (code == 403) {
-                            lastErrorMessage = "Server access denied (HTTP 403). Tracking paused."
-                            break
-                        } else {
-                            lastErrorMessage = "Server error (HTTP $code). Retrying later."
-                            break
-                        }
                     }
-                }
 
-                if (totalSyncedThisRound > 0) {
-                    EventReporter.addLocalLog("Synced $totalSyncedThisRound events to server")
-                }
-
-            } catch (e: Exception) {
-                Log.e(TAG, "Sync error: ${e.message}")
-                lastErrorMessage = if (e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException) {
-                    "Cannot connect to server. Check your internet connection."
-                } else {
-                    "Sync error: ${e.localizedMessage ?: "Unknown error"}"
-                }
-            } finally {
-                isCurrentlySyncing = false
-                withContext(Dispatchers.Main) {
-                    notifyStateChange(appCtx)
-                    val (_, _, remaining) = db.getStats()
-                    onComplete?.invoke(remaining == 0, lastErrorMessage)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Sync error: ${e.message}")
+                    lastErrorMessage = if (e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException) {
+                        "Cannot connect to server. Check your internet connection."
+                    } else {
+                        "Sync error: ${e.localizedMessage ?: "Unknown error"}"
+                    }
+                } finally {
+                    isCurrentlySyncing = false
+                    withContext(Dispatchers.Main) {
+                        notifyStateChange(appCtx)
+                        val (_, _, remaining) = db.getStats()
+                        onComplete?.invoke(remaining == 0 && lastErrorMessage == null, lastErrorMessage)
+                    }
                 }
             }
         }
@@ -352,58 +384,71 @@ object SyncEngine {
 
     /**
      * Pulls delta changes from GET /api/v1/mobile/sync/changes?cursor=N
+     * Loops while has_more == true and merges changes cleanly into local cache.
      */
     suspend fun pullDeltaChanges(context: Context): Boolean {
         val appCtx = context.applicationContext
         try {
             val geoPrefs = appCtx.getSharedPreferences(PREFS_GEO, Context.MODE_PRIVATE)
-            val currentCursor = geoPrefs.getLong(KEY_CURSOR, 0L)
+            var currentCursor = geoPrefs.getLong(KEY_CURSOR, 0L)
+            var pagesFetched = 0
 
-            Log.d(TAG, "Pulling delta changes from cursor $currentCursor...")
             ApiClient.init(appCtx)
-            val response = ApiClient.apiService.getSyncChanges(cursor = currentCursor, limit = 200)
 
-            if (!response.isSuccessful || response.body() == null) {
-                Log.e(TAG, "Delta changes pull failed with HTTP ${response.code()}")
-                return false
-            }
+            while (pagesFetched < 15) {
+                pagesFetched++
+                Log.d(TAG, "Pulling delta changes from cursor $currentCursor (page $pagesFetched)...")
+                val response = ApiClient.apiService.getSyncChanges(cursor = currentCursor, limit = 200)
 
-            val body = response.body()!!
-            isNetworkAvailable = true
-            withContext(Dispatchers.Main) { notifyStateChange(appCtx) }
-            if (body.resyncRequired) {
-                Log.w(TAG, "Server signaled resync_required=true. Pulling fresh snapshot.")
-                return pullSnapshot(appCtx)
-            }
-
-            if (body.changes.isNotEmpty()) {
-                val deleteOps = body.changes.filter { it.op.equals("DELETE", ignoreCase = true) }
-                if (deleteOps.isNotEmpty()) {
-                    applyDeletes(appCtx, deleteOps)
+                if (!response.isSuccessful || response.body() == null) {
+                    val errBody = try { response.errorBody()?.string() } catch (_: Exception) { null }
+                    Log.e(TAG, "Delta changes pull failed with HTTP ${response.code()}: $errBody")
+                    return false
                 }
 
-                val snapshotEntities = body.changes.mapNotNull { change ->
-                    if (change.op.equals("DELETE", ignoreCase = true)) {
-                        null
-                    } else {
-                        SnapshotEntity(
-                            entityType = change.entityType,
-                            entityId = change.entityId,
-                            entityVersion = change.entityVersion,
-                            payload = change.payload
-                        )
+                val body = response.body()!!
+                isNetworkAvailable = true
+                withContext(Dispatchers.Main) { notifyStateChange(appCtx) }
+
+                if (body.resyncRequired) {
+                    Log.w(TAG, "Server signaled resync_required=true. Pulling fresh snapshot.")
+                    return pullSnapshot(appCtx)
+                }
+
+                if (body.changes.isNotEmpty()) {
+                    val deleteOps = body.changes.filter { it.op.equals("DELETE", ignoreCase = true) }
+                    if (deleteOps.isNotEmpty()) {
+                        applyDeletes(appCtx, deleteOps)
+                    }
+
+                    val snapshotEntities = body.changes.mapNotNull { change ->
+                        if (change.op.equals("DELETE", ignoreCase = true)) {
+                            null
+                        } else {
+                            SnapshotEntity(
+                                entityType = change.entityType,
+                                entityId = change.entityId,
+                                entityVersion = change.entityVersion,
+                                payload = change.payload
+                            )
+                        }
+                    }
+                    if (snapshotEntities.isNotEmpty()) {
+                        applyEntities(appCtx, snapshotEntities, isDelta = true)
                     }
                 }
-                if (snapshotEntities.isNotEmpty()) {
-                    applyEntities(appCtx, snapshotEntities)
+
+                currentCursor = body.nextCursor
+                geoPrefs.edit().putLong(KEY_CURSOR, currentCursor).apply()
+
+                if (!body.hasMore || body.changes.isEmpty()) {
+                    break
                 }
             }
 
-            geoPrefs.edit().putLong(KEY_CURSOR, body.nextCursor).apply()
-
             try {
-                ApiClient.apiService.ackSync(SyncAckRequest(body.nextCursor))
-                Log.d(TAG, "Acknowledged delta cursor ${body.nextCursor} with backend")
+                ApiClient.apiService.ackSync(SyncAckRequest(currentCursor))
+                Log.d(TAG, "Acknowledged delta cursor $currentCursor with backend")
             } catch (ackEx: Exception) {
                 Log.w(TAG, "Failed to ack delta cursor: ${ackEx.message}")
             }
@@ -417,18 +462,22 @@ object SyncEngine {
 
     /**
      * Performs a heartbeat check with POST /api/v1/mobile/heartbeat
+     * Also updates device metadata via PUT /api/v1/mobile/device if permission state or app version changed.
      */
     private fun performHeartbeat(context: Context) {
         scope.launch {
             try {
                 val geoPrefs = context.getSharedPreferences(PREFS_GEO, Context.MODE_PRIVATE)
                 val currentCursor = geoPrefs.getLong(KEY_CURSOR, 0L)
+                val permState = getLocationPermissionState(context)
 
                 ApiClient.init(context)
+                syncDeviceMetadataIfNeeded(context, permState)
+
                 val request = MobileHeartbeatRequest(
-                    appVersion = "2.2",
+                    appVersion = BuildConfig.VERSION_NAME,
                     cursor = currentCursor,
-                    locationPermissionState = "ALWAYS"
+                    locationPermissionState = permState
                 )
                 val response = ApiClient.apiService.heartbeat(request)
                 if (response.isSuccessful && response.body() != null) {
@@ -439,6 +488,8 @@ object SyncEngine {
                         Log.d(TAG, "Heartbeat signaled pending changes. Pulling deltas...")
                         pullDeltaChanges(context)
                     }
+                } else {
+                    Log.w(TAG, "Heartbeat HTTP ${response.code()}")
                 }
             } catch (e: Exception) {
                 Log.d(TAG, "Heartbeat error: ${e.message}")
@@ -446,10 +497,71 @@ object SyncEngine {
         }
     }
 
+    fun getLocationPermissionState(context: Context): String {
+        val fineGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarseGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fineGranted && !coarseGranted) return "DENIED"
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bgGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (bgGranted) "ALWAYS" else "WHILE_IN_USE"
+        } else {
+            "ALWAYS"
+        }
+    }
+
+    private suspend fun syncDeviceMetadataIfNeeded(context: Context, permState: String) {
+        val geoPrefs = context.getSharedPreferences(PREFS_GEO, Context.MODE_PRIVATE)
+        val lastPerm = geoPrefs.getString("LAST_REPORTED_PERM_STATE", null)
+        val lastVer = geoPrefs.getString("LAST_REPORTED_APP_VER", null)
+        val currentVer = BuildConfig.VERSION_NAME
+
+        if (lastPerm == permState && lastVer == currentVer) return
+
+        try {
+            val res = ApiClient.apiService.updateDevice(
+                request = MobileDeviceUpdateRequest(
+                    pushToken = null,
+                    appVersion = currentVer,
+                    osVersion = Build.VERSION.RELEASE ?: "14",
+                    locationPermissionState = permState
+                )
+            )
+            if (res.isSuccessful) {
+                geoPrefs.edit()
+                    .putString("LAST_REPORTED_PERM_STATE", permState)
+                    .putString("LAST_REPORTED_APP_VER", currentVer)
+                    .apply()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun parseErrorCode(errBody: String?): String? {
+        if (errBody.isNullOrBlank()) return null
+        return try {
+            val json = JSONObject(errBody)
+            if (json.has("code") && !json.isNull("code")) json.getString("code") else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun parseErrorDetail(errBody: String?): String? {
+        if (errBody.isNullOrBlank()) return null
+        return try {
+            val json = JSONObject(errBody)
+            when {
+                json.has("detail") && !json.isNull("detail") -> json.getString("detail")
+                json.has("message") && !json.isNull("message") -> json.getString("message")
+                else -> null
+            }
+        } catch (_: Exception) { null }
+    }
+
     /**
-     * Parses and applies synced snapshot entities into local SharedPreferences and models
+     * Parses and applies synced snapshot or delta entities into local SharedPreferences and models.
+     * When [isDelta] is true, incoming entities are merged/upserted into existing cached lists
+     * instead of replacing the entire cache.
      */
-    fun applyEntities(context: Context, entities: List<SnapshotEntity>) {
+    fun applyEntities(context: Context, entities: List<SnapshotEntity>, isDelta: Boolean = false) {
         val userPrefs = context.getSharedPreferences(PREFS_USER, Context.MODE_PRIVATE)
         val geoPrefs = context.getSharedPreferences(PREFS_GEO, Context.MODE_PRIVATE)
 
@@ -511,6 +623,7 @@ object SyncEngine {
                             .putInt("GEOFENCE_RADIUS_M", s.geofenceCircleRadiusM)
                             .putInt("APPROACH_POLLING_S", s.approachPollingIntervalS)
                             .putInt("CONFIRM_POLLING_S", s.confirmationPollingIntervalS)
+                            .putInt("LOCATION_POLICY_VERSION", s.locationPolicyVersion)
                             .putInt("ALARM_LEAD_MINUTES", s.alarmLeadMinutes)
                             .putString("TIMEZONE", s.timezone)
                             .apply()
@@ -574,21 +687,63 @@ object SyncEngine {
         }
 
         // 2. Process Day Plans & Resolve Work Hours
-        if (dayPlans.isNotEmpty()) {
-            geoPrefs.edit()
-                .putString("CACHED_DAY_PLANS_JSON", gson.toJson(dayPlans))
-                .apply()
+        val mergedDayPlans: List<DayPlanPayload> = if (isDelta) {
+            val existingJson = geoPrefs.getString("CACHED_DAY_PLANS_JSON", null)
+            val existingList: MutableList<DayPlanPayload> = if (!existingJson.isNullOrEmpty()) {
+                try {
+                    val dpType = object : TypeToken<MutableList<DayPlanPayload>>() {}.type
+                    gson.fromJson(existingJson, dpType) ?: mutableListOf()
+                } catch (_: Exception) { mutableListOf() }
+            } else mutableListOf()
+
+            if (dayPlans.isNotEmpty()) {
+                val map = existingList.associateBy { it.workDate }.toMutableMap()
+                for (dp in dayPlans) {
+                    map[dp.workDate] = dp
+                }
+                val merged = map.values.sortedBy { it.workDate }
+                geoPrefs.edit().putString("CACHED_DAY_PLANS_JSON", gson.toJson(merged)).apply()
+                merged
+            } else {
+                existingList
+            }
+        } else {
+            if (dayPlans.isNotEmpty()) {
+                geoPrefs.edit().putString("CACHED_DAY_PLANS_JSON", gson.toJson(dayPlans)).apply()
+            }
+            dayPlans
         }
 
         // Cache Schedule Items
-        if (scheduleItems.isNotEmpty()) {
-            geoPrefs.edit()
-                .putString("CACHED_SCHEDULE_ITEMS_JSON", gson.toJson(scheduleItems))
-                .apply()
+        val mergedScheduleItems: List<ScheduleItemPayload> = if (isDelta) {
+            val existingJson = geoPrefs.getString("CACHED_SCHEDULE_ITEMS_JSON", null)
+            val existingList: MutableList<ScheduleItemPayload> = if (!existingJson.isNullOrEmpty()) {
+                try {
+                    val siType = object : TypeToken<MutableList<ScheduleItemPayload>>() {}.type
+                    gson.fromJson(existingJson, siType) ?: mutableListOf()
+                } catch (_: Exception) { mutableListOf() }
+            } else mutableListOf()
+
+            if (scheduleItems.isNotEmpty()) {
+                val map = existingList.associateBy { it.scheduledWorkId }.toMutableMap()
+                for (si in scheduleItems) {
+                    map[si.scheduledWorkId] = si
+                }
+                val merged = map.values.toList()
+                geoPrefs.edit().putString("CACHED_SCHEDULE_ITEMS_JSON", gson.toJson(merged)).apply()
+                merged
+            } else {
+                existingList
+            }
+        } else {
+            if (scheduleItems.isNotEmpty()) {
+                geoPrefs.edit().putString("CACHED_SCHEDULE_ITEMS_JSON", gson.toJson(scheduleItems)).apply()
+            }
+            scheduleItems
         }
 
         val todayDate = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(Date())
-        val todayPlan = dayPlans.find { it.workDate == todayDate } ?: dayPlans.firstOrNull()
+        val todayPlan = mergedDayPlans.find { it.workDate == todayDate } ?: mergedDayPlans.firstOrNull()
 
         val weeklyOffDayStr = userPrefs.getString("WEEKLY_OFF_DAY", "Friday") ?: "Friday"
         val allDaysShort = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -635,9 +790,9 @@ object SyncEngine {
                     boundaryMissing = rawJob.boundaryMissing
                 )
             })
-        } else if (scheduleItems.isNotEmpty()) {
-            // Synthesize from schedule items if rawJobs was empty
-            val groupedByJob = scheduleItems.groupBy { it.jobId }
+        } else if (!isDelta && mergedScheduleItems.isNotEmpty()) {
+            // Synthesize from schedule items on full snapshot if rawJobs was empty
+            val groupedByJob = mergedScheduleItems.groupBy { it.jobId }
             for ((jobId, items) in groupedByJob) {
                 val firstItem = items.firstOrNull()
                 jobItems.add(
@@ -661,10 +816,28 @@ object SyncEngine {
             }
         }
 
-        // ALWAYS save CACHED_JOBS_JSON (even if empty, so unassignments take effect)
-        geoPrefs.edit()
-            .putString("CACHED_JOBS_JSON", gson.toJson(jobItems))
-            .apply()
+        if (isDelta) {
+            if (jobItems.isNotEmpty()) {
+                val existingJson = geoPrefs.getString("CACHED_JOBS_JSON", null)
+                val existingJobs: MutableList<JobItem> = if (!existingJson.isNullOrEmpty()) {
+                    try {
+                        val jType = object : TypeToken<MutableList<JobItem>>() {}.type
+                        gson.fromJson(existingJson, jType) ?: mutableListOf()
+                    } catch (_: Exception) { mutableListOf() }
+                } else mutableListOf()
+
+                val jobMap = existingJobs.associateBy { it.jobId }.toMutableMap()
+                for (j in jobItems) {
+                    jobMap[j.jobId] = j
+                }
+                geoPrefs.edit().putString("CACHED_JOBS_JSON", gson.toJson(jobMap.values.toList())).apply()
+            }
+        } else {
+            // On full snapshot, ALWAYS save CACHED_JOBS_JSON (even if empty, so unassignments take effect)
+            geoPrefs.edit()
+                .putString("CACHED_JOBS_JSON", gson.toJson(jobItems))
+                .apply()
+        }
 
         // Notify active activities to refresh UI with fresh server data immediately
         mainHandler.post {
